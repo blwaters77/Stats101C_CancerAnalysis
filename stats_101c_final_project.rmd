@@ -1,6 +1,6 @@
 ---
 title: "Stats 101C Final Project"
-author: "Briana Waters"
+author: "Briana Waters, Samuel Kelly, Sanghyun Kim, William"
 date: "`r Sys.Date()`"
 output:
   pdf_document: default
