@@ -1,0 +1,128 @@
+---
+title: "Stats 101C Final Project"
+author: "Briana Waters"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Libraries
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(GGally)
+
+```
+
+
+## Get info about Data frames given
+```{r}
+
+C.train <- read.csv("SkinCancerTrain.csv")
+C.test <- read.csv("SkinCancerTestNoY.csv")
+
+head(C.train)
+head(C.test)
+
+dim(C.train)
+dim(C.test)
+
+sum(sapply(C.train, is.character))
+sum(sapply(C.train, is.numeric))
+
+colSums(is.na(C.train))
+colSums(is.na(C.test))
+
+#every variable has ~8% missing values
+colMeans(is.na(C.train)) * 100
+colMeans(is.na(C.test)) * 100
+
+
+```
+
+## Initial Fixing
+```{r}
+
+C.train <- C.train %>% mutate(across(where(is.character), as.factor))
+C.train$outdoor_job <- factor(C.train$outdoor_job)
+C.train$zip_code_last_digit <- factor(C.train$zip_code_last_digit)
+
+```
+
+## Initial Visualizations
+```{r}
+
+table(C.train$Cancer)
+prop.table(table(C.train$Cancer))
+
+#numerical summaries
+C.train %>%
+  select(where(is.numeric)) %>%
+  summary()
+
+#density plots for numerical variables
+set.seed(1)
+
+C.train_sample <- C.train %>%
+  sample_n(5000)   
+
+num_cols <- C.train_sample %>%
+  select(-Cancer) %>%
+  select(where(is.numeric))
+
+#make ggpairs for all numerical variables, splitting up into 6 variables per output for visibility
+ggpairs(num_cols, columns = 1:6,
+        aes(color = C.train_sample$Cancer, alpha = 0.4),
+        progress = FALSE)
+
+ggpairs(num_cols, columns = 7:12,
+        aes(color = C.train_sample$Cancer, alpha = 0.4),
+        progress = FALSE)
+
+ggpairs(num_cols, columns = 13:19,
+        aes(color = C.train_sample$Cancer, alpha = 0.4),
+        progress = FALSE)
+
+#bar charts for categorical variables
+C.train %>%
+  select(where(is.factor)) %>%            
+  pivot_longer(cols = everything(),
+               names_to = "variable",
+               values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_bar(fill = "steelblue") +
+  facet_wrap(~ variable, scales = "free") +
+  coord_flip() +
+  theme_bw() +
+  labs(title = "Bar Charts for All Categorical Variables",
+       x = "Category",
+       y = "Count")
+
+ggplot(data = C.train) +
+  geom_bar(mapping = aes(x = sunscreen_freq))
+
+
+ggplot(data = C.train, aes(x = sunscreen_spf, fill = Cancer)) +
+  geom_bar(position = "dodge") +
+  labs(title = "Grouped Bar Chart of Category1 by Category2",
+       x = "Category 1",
+       y = "Count")
+
+
+
+
+```
+
+
+## Cleaning 
+
+
+
+
