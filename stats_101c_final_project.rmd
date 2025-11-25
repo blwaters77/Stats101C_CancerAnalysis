@@ -28,8 +28,8 @@ library(GGally)
 C.train <- read.csv("SkinCancerTrain.csv")
 C.test <- read.csv("SkinCancerTestNoY.csv")
 
-head(C.train)
-head(C.test)
+#head(C.train)
+#head(C.test)
 
 dim(C.train)
 dim(C.test)
@@ -37,12 +37,12 @@ dim(C.test)
 sum(sapply(C.train, is.character))
 sum(sapply(C.train, is.numeric))
 
-colSums(is.na(C.train))
-colSums(is.na(C.test))
+#colSums(is.na(C.train))
+#colSums(is.na(C.test))
 
 #every variable has ~8% missing values
-colMeans(is.na(C.train)) * 100
-colMeans(is.na(C.test)) * 100
+#colMeans(is.na(C.train)) * 100
+#colMeans(is.na(C.test)) * 100
 
 
 ```
@@ -77,7 +77,7 @@ C.test <- C.test %>%
 #set seed
 set.seed(1)
 
-#get prop table for cancer results
+#get prop table for cancer results (Benign 47.736%, Malignant 52.264%)
 table(C.train$Cancer)
 prop.table(table(C.train$Cancer))
 
@@ -92,6 +92,7 @@ C.train %>%
   pivot_longer(cols = -Cancer,
                names_to = "variable",
                values_to = "value") %>%
+  drop_na(value) %>% #for now we can drop NA until we clean data
   ggplot(aes(x = value, fill = Cancer)) +
   geom_density(alpha = 0.4) +
   facet_wrap(~ variable, scales = "free") +
@@ -103,12 +104,15 @@ C.train %>%
 
 ## Categorical Visualizations
 ```{r}
+
+set.seed(11292005)
+
 cat_vars <- C.train %>% 
   select(where(is.factor)) %>% 
   names()
 
 
-# Break into groups of 5
+#break into groups of 10 for readability
 group1 <- cat_vars[1:10]
 group2 <- cat_vars[11:20]
 group3 <- cat_vars[21:length(cat_vars)]
@@ -140,6 +144,9 @@ plot_cat_group(group3)
 
 ## Cleaning 
 
+- handle NA values (drop, median, mice, forest?)
+- simple transformations if skew in data
+- clean both train and test
 
 
 
