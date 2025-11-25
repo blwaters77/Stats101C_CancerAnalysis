@@ -1,6 +1,6 @@
 ---
 title: "Stats 101C Final Project"
-author: "Briana Waters, Samuel Kelly, Sanghyun Kim, William"
+author: "Briana Waters, Samuel Kelly, Sanghyun Kim, William Wu"
 date: "`r Sys.Date()`"
 output:
   pdf_document: default
@@ -50,15 +50,34 @@ colMeans(is.na(C.test)) * 100
 ## Initial Fixing
 ```{r}
 
-C.train <- C.train %>% mutate(across(where(is.character), as.factor))
-C.train$outdoor_job <- factor(C.train$outdoor_job)
-C.train$zip_code_last_digit <- factor(C.train$zip_code_last_digit)
+#make every character variable a factor
+C.train <- C.train %>%
+  mutate(across(where(is.character), as.factor))
+
+C.test <- C.test %>%
+  mutate(across(where(is.character), as.factor))
+
+#fix outdoor job and last digit of zipcodes to factors as well
+C.train <- C.train %>%
+  mutate(
+    outdoor_job = factor(outdoor_job),
+    zip_code_last_digit = factor(zip_code_last_digit)
+  )
+
+C.test <- C.test %>%
+  mutate(
+    outdoor_job = factor(outdoor_job),
+    zip_code_last_digit = factor(zip_code_last_digit)
+  )
 
 ```
 
-## Initial Visualizations
+## Numerical Visualizations
 ```{r}
+#set seed
+set.seed(1)
 
+#get prop table for cancer results
 table(C.train$Cancer)
 prop.table(table(C.train$Cancer))
 
@@ -67,59 +86,57 @@ C.train %>%
   select(where(is.numeric)) %>%
   summary()
 
-#density plots for numerical variables
-set.seed(1)
-
-C.train_sample <- C.train %>%
-  sample_n(5000)   
-
-num_cols <- C.train_sample %>%
-  select(-Cancer) %>%
-  select(where(is.numeric))
-
-#make ggpairs for all numerical variables, splitting up into 6 variables per output for visibility
-ggpairs(num_cols, columns = 1:6,
-        aes(color = C.train_sample$Cancer, alpha = 0.4),
-        progress = FALSE)
-
-ggpairs(num_cols, columns = 7:12,
-        aes(color = C.train_sample$Cancer, alpha = 0.4),
-        progress = FALSE)
-
-ggpairs(num_cols, columns = 13:19,
-        aes(color = C.train_sample$Cancer, alpha = 0.4),
-        progress = FALSE)
-
-#bar charts for categorical variables
+#make density plots for all numerical variables
 C.train %>%
-  select(where(is.factor)) %>%            
-  pivot_longer(cols = everything(),
+  select(Cancer, where(is.numeric)) %>%
+  pivot_longer(cols = -Cancer,
                names_to = "variable",
                values_to = "value") %>%
-  ggplot(aes(x = value)) +
-  geom_bar(fill = "steelblue") +
+  ggplot(aes(x = value, fill = Cancer)) +
+  geom_density(alpha = 0.4) +
   facet_wrap(~ variable, scales = "free") +
-  coord_flip() +
   theme_bw() +
-  labs(title = "Bar Charts for All Categorical Variables",
-       x = "Category",
-       y = "Count")
-
-ggplot(data = C.train) +
-  geom_bar(mapping = aes(x = sunscreen_freq))
-
-
-ggplot(data = C.train, aes(x = sunscreen_spf, fill = Cancer)) +
-  geom_bar(position = "dodge") +
-  labs(title = "Grouped Bar Chart of Category1 by Category2",
-       x = "Category 1",
-       y = "Count")
-
-
-
+  labs(title = "Density Plots of Numeric Predictors by Cancer Status")
 
 ```
 
+
+## Categorical Visualizations
+```{r}
+cat_vars <- C.train %>% 
+  select(where(is.factor)) %>% 
+  names()
+
+
+# Break into groups of 5
+group1 <- cat_vars[1:10]
+group2 <- cat_vars[11:20]
+group3 <- cat_vars[21:length(cat_vars)]
+                   
+plot_cat_group <- function(vars) {
+  C.train %>%
+    sample_n(5000) %>%
+    select(Cancer, all_of(vars)) %>%
+    pivot_longer(cols = -Cancer,
+                 names_to = "variable",
+                 values_to = "value") %>%
+    ggplot(aes(x = value, fill = Cancer)) +
+    geom_bar(position = "fill") +
+    facet_wrap(~ variable, scales = "free") +
+    coord_flip() +
+    theme_bw(base_size = 9) +
+    labs(
+      title = "Proportion of Cancer by Categorical Predictors",
+      x = "Category",
+      y = "Proportion"
+    )
+}
+
+plot_cat_group(group1)
+plot_cat_group(group2)
+plot_cat_group(group3)
+
+```
 
 ## Cleaning 
 
