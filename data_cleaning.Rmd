@@ -1,0 +1,519 @@
+---
+title: "final_data_cleaning"
+author: "Samuel Kelly"
+date: "2025-11-26"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+train <- read.csv("SkinCancerTrain.csv")
+test <- read.csv("SkinCancerTestNoY.csv")
+```
+
+## Remove Noisy Variables
+
+```{r remove-variables}
+# List of variables to remove
+vars_to_remove <- c(
+  "monthly_screen_time_minutes",
+  "preferred_shoe_type",
+  "years_lived_at_address",
+  "participates_outdoor_sports",
+  "uses_smartwatch",
+  "favorite_cuisine",
+  "desk_height_cm",
+  "zip_code_last_digit",
+  "vitamin_d_supplement",
+  "commute_minutes",
+  "music_genre",
+  "phone_brand",
+  "favorite_color",
+  "pets",
+  "exercise_freq_per_week",
+  "access_to_nude_beach",
+  "distance_from_beach_km",
+  "outdoor_job",
+  "education",
+  "urban_rural",
+  "occupation",
+  "residence_lon",
+  "residence_lat",
+  "near_high_power_cables",
+  "sunscreen_brand",
+  "sunscreen_type"
+)
+
+# Remove variables from both datasets
+train <- train[, !names(train) %in% vars_to_remove]
+test <- test[, !names(test) %in% vars_to_remove]
+
+cat("Removed", length(vars_to_remove), "variables\n")
+cat("Training set dimensions after removal:", dim(train), "\n")
+cat("Test set dimensions after removal:", dim(test), "\n")
+```
+
+**Data Overview**
+
+```{r variable-types}
+# Variable types
+var_types <- data.frame(
+  Variable = names(train),
+  Type = sapply(train, class),
+  stringsAsFactors = FALSE
+)
+print(var_types)
+```
+
+```{r target-distribution}
+# Distribution of Cancer variable (Benign vs Malignant)
+cat("Cancer Variable Distribution:\n")
+cancer_table <- table(train$Cancer)
+print(cancer_table)
+cat("\nProportions:\n")
+print(prop.table(cancer_table))
+cat("\nPercentage:\n")
+print(round(prop.table(cancer_table) * 100, 2))
+```
+
+```{r missing-data}
+# Missing data patterns
+missing_summary <- data.frame(
+  Variable = names(train),
+  Missing_Count = colSums(is.na(train)),
+  Missing_Percentage = round(colSums(is.na(train)) / nrow(train) * 100, 2),
+  stringsAsFactors = FALSE
+)
+missing_summary <- missing_summary[order(-missing_summary$Missing_Count), ]
+print(missing_summary[missing_summary$Missing_Count > 0, ])
+```
+
+```{r summary-stats}
+# Summary statistics for numeric variables
+numeric_vars <- sapply(train, is.numeric)
+cat("Numeric variables summary:\n")
+summary(train[, numeric_vars])
+```
+
+```{r factor-levels}
+# Check factor/categorical variables - show number of unique levels
+categorical_vars <- sapply(train, function(x) is.character(x) | is.factor(x))
+cat_levels <- data.frame(
+  Variable = names(train)[categorical_vars],
+  Unique_Levels = sapply(train[, categorical_vars, drop = FALSE], function(x) length(unique(x))),
+  stringsAsFactors = FALSE
+)
+cat_levels <- cat_levels[order(-cat_levels$Unique_Levels), ]
+print(cat_levels)
+```
+
+```{r categorical-levels}
+# Print all levels for each categorical variable
+categorical_vars <- sapply(train, function(x) is.character(x) | is.factor(x))
+cat_var_names <- names(train)[categorical_vars]
+
+for(var in cat_var_names) {
+  cat("\n", var, ":\n")
+  levels <- sort(unique(train[[var]]))
+  print(levels)
+  cat("(Total unique values:", length(levels), ")\n")
+}
+```
+
+```{r lesion-location-analysis}
+# Analyze lesion_location for encoding options
+cat("Lesion Location Distribution:\n")
+lesion_loc_table <- table(train$lesion_location, useNA = "ifany")
+print(lesion_loc_table)
+cat("\nProportions:\n")
+print(round(prop.table(lesion_loc_table) * 100, 2))
+
+# Check association with Cancer outcome
+cat("\nLesion Location by Cancer Type:\n")
+lesion_cancer_table <- table(train$lesion_location, train$Cancer, useNA = "ifany")
+print(lesion_cancer_table)
+cat("\nMalignancy Rate by Location:\n")
+malignancy_rate <- prop.table(lesion_cancer_table, margin = 1)[, "Malignant"] * 100
+print(round(malignancy_rate, 2))
+```
+
+```{r lesion-color-analysis}
+# Analyze lesion_color for encoding options
+cat("Lesion Color Distribution:\n")
+lesion_color_table <- table(train$lesion_color, useNA = "ifany")
+print(lesion_color_table)
+cat("\nProportions:\n")
+print(round(prop.table(lesion_color_table) * 100, 2))
+
+# Check association with Cancer outcome
+cat("\nLesion Color by Cancer Type:\n")
+lesion_color_cancer_table <- table(train$lesion_color, train$Cancer, useNA = "ifany")
+print(lesion_color_cancer_table)
+cat("\nMalignancy Rate by Color:\n")
+malignancy_rate_color <- prop.table(lesion_color_cancer_table, margin = 1)[, "Malignant"] * 100
+print(round(malignancy_rate_color, 2))
+```
+
+## Handle Missing Values in Numeric Variables
+
+```{r impute-numeric-missing}
+# Identify numeric variables (excluding target variable Cancer and row index X)
+numeric_vars <- sapply(train, is.numeric)
+numeric_var_names <- names(train)[numeric_vars & names(train) != "Cancer" & names(train) != "X"]
+
+cat("Numeric variables to check for missing values:", paste(numeric_var_names, collapse = ", "), "\n\n")
+
+# Impute missing values with median for each numeric variable
+for(var in numeric_var_names) {
+  train_missing <- sum(is.na(train[[var]]))
+  test_missing <- sum(is.na(test[[var]]))
+  
+  if(train_missing > 0 || test_missing > 0) {
+    # Calculate median from training set (to avoid data leakage)
+    median_value <- median(train[[var]], na.rm = TRUE)
+    
+    # Impute in training set
+    train[[var]][is.na(train[[var]])] <- median_value
+    
+    # Impute in test set using same median value
+    test[[var]][is.na(test[[var]])] <- median_value
+    
+    # Verify no missing values remain
+    train_missing_after <- sum(is.na(train[[var]]))
+    test_missing_after <- sum(is.na(test[[var]]))
+    
+    cat("Imputed", var, "- Training missing:", train_missing, "->", train_missing_after,
+        ", Test missing:", test_missing, "->", test_missing_after,
+        ", Median:", round(median_value, 2), "\n")
+    
+    # Check if any missing values remain (should be 0)
+    if(train_missing_after > 0 || test_missing_after > 0) {
+      warning(paste("Warning: Still have missing values in", var, 
+                     "- Train:", train_missing_after, "Test:", test_missing_after))
+    }
+  }
+}
+
+cat("\nMissing value imputation complete.\n")
+```
+
+## Handle Missing Values in Categorical Variables (KNN Imputation)
+
+```{r impute-categorical-knn}
+# Identify categorical variables (excluding target variable Cancer)
+categorical_vars <- sapply(train, function(x) is.character(x) | is.factor(x))
+cat_var_names <- names(train)[categorical_vars & names(train) != "Cancer"]
+
+cat("Categorical variables to check for missing values:", paste(cat_var_names, collapse = ", "), "\n\n")
+
+# Function to get mode (most frequent value)
+get_mode <- function(x) {
+  x <- x[!is.na(x)]
+  if(length(x) == 0) return(NA)
+  ux <- unique(x)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+# Function to impute categorical variable using KNN
+impute_categorical_knn <- function(data_train, data_test, var_name, k = 10) {
+  # Check if variable has missing values
+  train_missing <- sum(is.na(data_train[[var_name]]))
+  test_missing <- sum(is.na(data_test[[var_name]]))
+  
+  if(train_missing == 0 && test_missing == 0) {
+    return(list(train = data_train, test = data_test))
+  }
+  
+  # Get numeric variables for distance calculation
+  numeric_vars <- names(data_train)[sapply(data_train, is.numeric) & 
+                                     names(data_train) != "X" & 
+                                     names(data_train) != "Cancer"]
+  
+  if(length(numeric_vars) == 0) {
+    # If no numeric variables, use mode imputation
+    mode_val <- get_mode(data_train[[var_name]])
+    data_train[[var_name]][is.na(data_train[[var_name]])] <- mode_val
+    data_test[[var_name]][is.na(data_test[[var_name]])] <- mode_val
+    return(list(train = data_train, test = data_test))
+  }
+  
+  # Prepare data for distance calculation (use numeric variables only)
+  train_numeric <- data_train[, numeric_vars, drop = FALSE]
+  test_numeric <- data_test[, numeric_vars, drop = FALSE]
+  
+  # Standardize numeric variables for distance calculation
+  train_numeric_scaled <- scale(train_numeric)
+  test_numeric_scaled <- scale(test_numeric, 
+                               center = attr(train_numeric_scaled, "scaled:center"),
+                               scale = attr(train_numeric_scaled, "scaled:scale"))
+  
+  # Handle any remaining NA in scaled data (shouldn't happen after numeric imputation, but just in case)
+  train_numeric_scaled[is.na(train_numeric_scaled)] <- 0
+  test_numeric_scaled[is.na(test_numeric_scaled)] <- 0
+  
+  # Impute training set
+  if(train_missing > 0) {
+    train_missing_idx <- which(is.na(data_train[[var_name]]))
+    for(idx in train_missing_idx) {
+      # Calculate distances from this point to all other training points
+      # Use sweep to properly handle matrix subtraction
+      point_vector <- train_numeric_scaled[idx, , drop = FALSE]
+      other_points <- train_numeric_scaled[-idx, , drop = FALSE]
+      diff_matrix <- sweep(other_points, 2, point_vector, "-")
+      distances <- sqrt(rowSums(diff_matrix^2))
+      
+      # Get k nearest neighbors (excluding the point itself)
+      k_nearest <- order(distances)[seq_len(min(k, length(distances)))]
+      
+      # Get values of the categorical variable for k nearest neighbors
+      neighbor_values <- data_train[[var_name]][-idx][k_nearest]
+      neighbor_values <- neighbor_values[!is.na(neighbor_values)]
+      
+      # Use mode of k nearest neighbors
+      if(length(neighbor_values) > 0) {
+        data_train[[var_name]][idx] <- get_mode(neighbor_values)
+      } else {
+        # Fallback to overall mode if no valid neighbors
+        data_train[[var_name]][idx] <- get_mode(data_train[[var_name]])
+      }
+    }
+  }
+  
+  # Impute test set (using training set as reference)
+  if(test_missing > 0) {
+    test_missing_idx <- which(is.na(data_test[[var_name]]))
+    for(idx in test_missing_idx) {
+      # Calculate distances from this test point to all training points
+      # Use sweep to properly handle matrix subtraction
+      test_point <- test_numeric_scaled[idx, , drop = FALSE]
+      diff_matrix <- sweep(train_numeric_scaled, 2, test_point, "-")
+      distances <- sqrt(rowSums(diff_matrix^2))
+      
+      # Get k nearest neighbors from training set
+      k_nearest <- order(distances)[seq_len(min(k, length(distances)))]
+      
+      # Get values of the categorical variable for k nearest neighbors
+      neighbor_values <- data_train[[var_name]][k_nearest]
+      neighbor_values <- neighbor_values[!is.na(neighbor_values)]
+      
+      # Use mode of k nearest neighbors
+      if(length(neighbor_values) > 0) {
+        data_test[[var_name]][idx] <- get_mode(neighbor_values)
+      } else {
+        # Fallback to overall mode from training set
+        data_test[[var_name]][idx] <- get_mode(data_train[[var_name]])
+      }
+    }
+  }
+  
+  return(list(train = data_train, test = data_test))
+}
+
+# Impute each categorical variable using KNN
+for(var in cat_var_names) {
+  train_missing_before <- sum(is.na(train[[var]]))
+  test_missing_before <- sum(is.na(test[[var]]))
+  
+  if(train_missing_before > 0 || test_missing_before > 0) {
+    result <- impute_categorical_knn(train, test, var, k = 10)
+    train <- result$train
+    test <- result$test
+    
+    train_missing_after <- sum(is.na(train[[var]]))
+    test_missing_after <- sum(is.na(test[[var]]))
+    
+    cat("Imputed", var, "using KNN (k=10) - Training: ", train_missing_before, "->", train_missing_after,
+        ", Test: ", test_missing_before, "->", test_missing_after, "\n")
+  }
+}
+
+cat("\nKNN imputation for categorical variables complete.\n")
+```
+
+## Encoding Categorical Variables
+
+```{r encoding-categorical}
+# Identify all categorical variables (excluding target variable Cancer)
+categorical_vars <- sapply(train, function(x) is.character(x) | is.factor(x))
+cat_var_names <- names(train)[categorical_vars & names(train) != "Cancer"]
+
+cat("Categorical variables to encode:", paste(cat_var_names, collapse = ", "), "\n\n")
+
+# Store original dimensions
+cat("Original training dimensions:", dim(train), "\n")
+cat("Original test dimensions:", dim(test), "\n\n")
+
+# Define ordinal frequency encoding
+frequency_levels <- c("Never" = 0, "Rarely" = 1, "Sometimes" = 2, "Often" = 3, "Always" = 4)
+
+# Function to check if a variable has frequency levels
+has_frequency_levels <- function(var_values) {
+  unique_vals <- unique(var_values[!is.na(var_values)])
+  freq_vals <- names(frequency_levels)
+  # Check if all non-NA values are frequency levels
+  all(unique_vals %in% freq_vals) && length(unique_vals) > 0
+}
+
+# Separate ordinal frequency variables from other categorical variables
+ordinal_vars <- c()
+nominal_vars <- c()
+
+for(var in cat_var_names) {
+  if(has_frequency_levels(train[[var]])) {
+    ordinal_vars <- c(ordinal_vars, var)
+  } else {
+    nominal_vars <- c(nominal_vars, var)
+  }
+}
+
+cat("Ordinal frequency variables (numeric encoding):", paste(ordinal_vars, collapse = ", "), "\n")
+cat("Nominal categorical variables (one-hot encoding):", paste(nominal_vars, collapse = ", "), "\n\n")
+
+# Encode ordinal frequency variables as numeric
+for(var in ordinal_vars) {
+  # Encode training set
+  train_var <- as.character(train[[var]])
+  train_encoded <- frequency_levels[train_var]
+  train[[var]] <- as.numeric(train_encoded)
+  
+  # Encode test set
+  test_var <- as.character(test[[var]])
+  test_encoded <- frequency_levels[test_var]
+  test[[var]] <- as.numeric(test_encoded)
+  
+  cat("Encoded", var, "as ordinal numeric (0=Never, 1=Rarely, 2=Sometimes, 3=Often, 4=Always)\n")
+}
+
+cat("\n")
+
+# Function to create dummy variables for nominal variables
+create_dummy_vars <- function(var_values, var_name, all_levels) {
+  # Create data frame with one column per level
+  dummy_df <- data.frame(row.names = seq_along(var_values))
+  
+  for(level in all_levels) {
+    col_name <- paste0(var_name, "_", gsub(" ", "_", gsub("[^A-Za-z0-9_]", "_", level)))
+    dummy_df[[col_name]] <- as.numeric(var_values == level)
+  }
+  
+  return(dummy_df)
+}
+
+# Process nominal categorical variables with one-hot encoding
+train_dummy_list <- list()
+test_dummy_list <- list()
+
+for(var in nominal_vars) {
+  # Get all unique levels from both train and test
+  train_levels <- unique(train[[var]])
+  test_levels <- unique(test[[var]])
+  all_levels <- sort(unique(c(train_levels, test_levels)), na.last = TRUE)
+  all_levels <- all_levels[!is.na(all_levels)]
+  
+  # Replace NA with "Missing" for consistent encoding
+  train_var <- as.character(train[[var]])
+  train_var[is.na(train_var)] <- "Missing"
+  
+  test_var <- as.character(test[[var]])
+  test_var[is.na(test_var)] <- "Missing"
+  
+  # Add "Missing" to levels if it doesn't exist
+  if(!"Missing" %in% all_levels) {
+    all_levels <- c(all_levels, "Missing")
+  }
+  
+  # Create dummy variables
+  train_dummy <- create_dummy_vars(train_var, var, all_levels)
+  test_dummy <- create_dummy_vars(test_var, var, all_levels)
+  
+  # Ensure test has same columns as train (add missing columns with zeros)
+  missing_cols <- setdiff(names(train_dummy), names(test_dummy))
+  for(col in missing_cols) {
+    test_dummy[[col]] <- 0
+  }
+  # Remove columns in test that don't exist in train
+  test_dummy <- test_dummy[, names(train_dummy), drop = FALSE]
+  
+  train_dummy_list[[var]] <- train_dummy
+  test_dummy_list[[var]] <- test_dummy
+  
+  cat("Encoded", var, "- Created", ncol(train_dummy), "dummy variables\n")
+}
+
+# Combine all dummy variables for nominal variables
+if(length(nominal_vars) > 0) {
+  train_dummy_all <- do.call(cbind, train_dummy_list)
+  test_dummy_all <- do.call(cbind, test_dummy_list)
+  
+  # Remove original nominal categorical variables and add dummy variables
+  train_numeric <- train[, !names(train) %in% nominal_vars, drop = FALSE]
+  test_numeric <- test[, !names(test) %in% nominal_vars, drop = FALSE]
+  
+  train <- cbind(train_numeric, train_dummy_all)
+  test <- cbind(test_numeric, test_dummy_all)
+  
+  cat("\nTotal dummy variables created:", ncol(train_dummy_all), "\n")
+} else {
+  cat("\nNo nominal variables to one-hot encode\n")
+}
+
+cat("\nFinal training dimensions:", dim(train), "\n")
+cat("Final test dimensions:", dim(test), "\n")
+```
+
+## Create Interaction Terms
+
+```{r create-interactions}
+# Create interaction terms for experimentation
+# These interactions capture potential synergistic effects between variables
+
+cat("Creating interaction terms...\n\n")
+
+# 1. UV exposure * Sunscreen frequency (UV moderated by protection)
+# Higher UV with less sunscreen = higher risk
+if("avg_daily_uv" %in% names(train) && "sunscreen_freq" %in% names(train)) {
+  train$uv_sunscreen_interaction <- train$avg_daily_uv * train$sunscreen_freq
+  test$uv_sunscreen_interaction <- test$avg_daily_uv * test$sunscreen_freq
+  cat("Created: uv_sunscreen_interaction (avg_daily_uv * sunscreen_freq)\n")
+}
+
+# 2. Age * Sunburns (age amplifies effect of recent sun damage)
+# Older individuals with recent sunburns may have higher cumulative risk
+if("age" %in% names(train) && "sunburns_last_year" %in% names(train)) {
+  train$age_sunburns_interaction <- train$age * train$sunburns_last_year
+  test$age_sunburns_interaction <- test$age * test$sunburns_last_year
+  cat("Created: age_sunburns_interaction (age * sunburns_last_year)\n")
+}
+
+# 3. Lesion size * Number of lesions (multiple large lesions)
+# Multiple large lesions may indicate more advanced condition
+if("lesion_size_mm" %in% names(train) && "number_of_lesions" %in% names(train)) {
+  train$lesion_size_count_interaction <- train$lesion_size_mm * train$number_of_lesions
+  test$lesion_size_count_interaction <- test$lesion_size_mm * test$number_of_lesions
+  cat("Created: lesion_size_count_interaction (lesion_size_mm * number_of_lesions)\n")
+}
+
+# 4. UV exposure * Hat use (UV moderated by hat protection)
+# Higher UV with less hat use = higher risk
+if("avg_daily_uv" %in% names(train) && "hat_use" %in% names(train)) {
+  train$uv_hat_interaction <- train$avg_daily_uv * train$hat_use
+  test$uv_hat_interaction <- test$avg_daily_uv * test$hat_use
+  cat("Created: uv_hat_interaction (avg_daily_uv * hat_use)\n")
+}
+
+# 5. Age * BMI (age and body composition interaction)
+# Age-related changes in metabolism and immune function may interact with BMI
+if("age" %in% names(train) && "BMI" %in% names(train)) {
+  train$age_bmi_interaction <- train$age * train$BMI
+  test$age_bmi_interaction <- test$age * test$BMI
+  cat("Created: age_bmi_interaction (age * BMI)\n")
+}
+
+cat("\nInteraction terms created successfully.\n")
+cat("Final training dimensions:", dim(train), "\n")
+cat("Final test dimensions:", dim(test), "\n")
+```
+

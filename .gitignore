@@ -1,0 +1,18 @@
+# R Data files (too large for git)
+*.csv
+
+# R Markdown cache
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+
+# Knitr cache
+*_cache/
+*.html
+
+# OS files
+.DS_Store
+Thumbs.db
+
