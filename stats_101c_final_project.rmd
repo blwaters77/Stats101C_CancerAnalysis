@@ -1,0 +1,152 @@
+---
+title: "Stats 101C Final Project"
+author: "Briana Waters, Samuel Kelly, Sanghyun Kim, William Wu"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Libraries
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(GGally)
+
+```
+
+
+## Get info about Data frames given
+```{r}
+
+C.train <- read.csv("SkinCancerTrain.csv")
+C.test <- read.csv("SkinCancerTestNoY.csv")
+
+#head(C.train)
+#head(C.test)
+
+dim(C.train)
+dim(C.test)
+
+sum(sapply(C.train, is.character))
+sum(sapply(C.train, is.numeric))
+
+#colSums(is.na(C.train))
+#colSums(is.na(C.test))
+
+#every variable has ~8% missing values
+#colMeans(is.na(C.train)) * 100
+#colMeans(is.na(C.test)) * 100
+
+
+```
+
+## Initial Fixing
+```{r}
+
+#make every character variable a factor
+C.train <- C.train %>%
+  mutate(across(where(is.character), as.factor))
+
+C.test <- C.test %>%
+  mutate(across(where(is.character), as.factor))
+
+#fix outdoor job and last digit of zipcodes to factors as well
+C.train <- C.train %>%
+  mutate(
+    outdoor_job = factor(outdoor_job),
+    zip_code_last_digit = factor(zip_code_last_digit)
+  )
+
+C.test <- C.test %>%
+  mutate(
+    outdoor_job = factor(outdoor_job),
+    zip_code_last_digit = factor(zip_code_last_digit)
+  )
+
+```
+
+## Numerical Visualizations
+```{r}
+#set seed
+set.seed(1)
+
+#get prop table for cancer results (Benign 47.736%, Malignant 52.264%)
+table(C.train$Cancer)
+prop.table(table(C.train$Cancer))
+
+#numerical summaries
+C.train %>%
+  select(where(is.numeric)) %>%
+  summary()
+
+#make density plots for all numerical variables
+C.train %>%
+  select(Cancer, where(is.numeric)) %>%
+  pivot_longer(cols = -Cancer,
+               names_to = "variable",
+               values_to = "value") %>%
+  drop_na(value) %>% #for now we can drop NA until we clean data
+  ggplot(aes(x = value, fill = Cancer)) +
+  geom_density(alpha = 0.4) +
+  facet_wrap(~ variable, scales = "free") +
+  theme_bw() +
+  labs(title = "Density Plots of Numeric Predictors by Cancer Status")
+
+```
+
+
+## Categorical Visualizations
+```{r}
+
+set.seed(11292005)
+
+cat_vars <- C.train %>% 
+  select(where(is.factor)) %>% 
+  names()
+
+
+#break into groups of 10 for readability
+group1 <- cat_vars[1:10]
+group2 <- cat_vars[11:20]
+group3 <- cat_vars[21:length(cat_vars)]
+                   
+plot_cat_group <- function(vars) {
+  C.train %>%
+    sample_n(5000) %>%
+    select(Cancer, all_of(vars)) %>%
+    pivot_longer(cols = -Cancer,
+                 names_to = "variable",
+                 values_to = "value") %>%
+    ggplot(aes(x = value, fill = Cancer)) +
+    geom_bar(position = "fill") +
+    facet_wrap(~ variable, scales = "free") +
+    coord_flip() +
+    theme_bw(base_size = 9) +
+    labs(
+      title = "Proportion of Cancer by Categorical Predictors",
+      x = "Category",
+      y = "Proportion"
+    )
+}
+
+plot_cat_group(group1)
+plot_cat_group(group2)
+plot_cat_group(group3)
+
+```
+
+## Cleaning 
+
+- handle NA values (drop, median, mice, forest?)
+- simple transformations if skew in data
+- clean both train and test
+
+
+
