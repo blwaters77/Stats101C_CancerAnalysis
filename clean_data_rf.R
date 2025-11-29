@@ -19,35 +19,37 @@
 
 clean_skin_cancer_data_rf <- function(train, test) {
   # ============================================================================
-  # Step 1: Remove Noisy Variables
+  # Step 1: Remove Truly Irrelevant Variables Only
   # ============================================================================
+  # IMPORTANT: Only remove variables that are genuinely irrelevant to skin cancer
+  # Let Random Forest determine feature importance - don't remove potentially useful features
   vars_to_remove <- c(
+    # Truly irrelevant lifestyle/preference variables
     "monthly_screen_time_minutes",
     "preferred_shoe_type",
     "years_lived_at_address",
-    "participates_outdoor_sports",
     "uses_smartwatch",
     "favorite_cuisine",
     "desk_height_cm",
     "zip_code_last_digit",
-    "vitamin_d_supplement",
     "commute_minutes",
     "music_genre",
     "phone_brand",
     "favorite_color",
     "pets",
-    "exercise_freq_per_week",
-    "access_to_nude_beach",
-    "distance_from_beach_km",
-    "outdoor_job",
-    "education",
-    "urban_rural",
-    "occupation",
-    "residence_lon",
-    "residence_lat",
-    "near_high_power_cables",
-    "sunscreen_brand",
-    "sunscreen_type"
+    "near_high_power_cables"
+    # KEEPING these potentially important variables:
+    # - outdoor_job: Direct UV exposure indicator
+    # - distance_from_beach_km: Sun exposure proxy
+    # - access_to_nude_beach: High UV exposure indicator
+    # - education: Health awareness/screening correlation
+    # - urban_rural: UV exposure patterns differ
+    # - occupation: Job-related sun exposure
+    # - residence_lat/lon: Geographic UV intensity
+    # - sunscreen_brand/type: Protection effectiveness varies
+    # - vitamin_d_supplement: Health consciousness indicator
+    # - participates_outdoor_sports: UV exposure indicator
+    # - exercise_freq_per_week: Outdoor activity proxy
   )
   
   train <- train[, !names(train) %in% vars_to_remove]
