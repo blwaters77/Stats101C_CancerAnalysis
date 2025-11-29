@@ -56,6 +56,57 @@ cat("Training set dimensions after removal:", dim(train), "\n")
 cat("Test set dimensions after removal:", dim(test), "\n")
 ```
 
+## Feature Correlations
+
+```{r feature-correlations}
+# Install corrplot if not available
+if (!require("corrplot", quietly = TRUE)) {
+  install.packages("corrplot")
+  library(corrplot)
+}
+
+# Identify numeric variables (excluding target and row index)
+numeric_vars <- sapply(train, is.numeric)
+numeric_var_names <- names(train)[numeric_vars & names(train) != "Cancer" & names(train) != "X"]
+
+# Calculate correlation matrix for numeric variables
+if(length(numeric_var_names) > 0) {
+  train_numeric <- train[, numeric_var_names, drop = FALSE]
+  cor_matrix <- cor(train_numeric, use = "pairwise.complete.obs")
+  
+  cat("Correlation matrix for numeric variables:\n")
+  cat("Number of numeric features:", length(numeric_var_names), "\n\n")
+  
+  # Display correlation matrix
+  print(round(cor_matrix, 2))
+  
+  # Visualize correlation matrix
+  corrplot(cor_matrix, method = "color", type = "upper", 
+           order = "hclust", tl.cex = 0.7, tl.col = "black",
+           title = "Feature Correlation Matrix (Numeric Variables)",
+           mar = c(0, 0, 2, 0))
+  
+  # Find highly correlated pairs (|correlation| > 0.7)
+  high_cor_pairs <- which(abs(cor_matrix) > 0.7 & abs(cor_matrix) < 1, arr.ind = TRUE)
+  if(nrow(high_cor_pairs) > 0) {
+    cat("\nHighly correlated feature pairs (|r| > 0.7):\n")
+    high_cor_df <- data.frame(
+      Var1 = rownames(cor_matrix)[high_cor_pairs[, 1]],
+      Var2 = colnames(cor_matrix)[high_cor_pairs[, 2]],
+      Correlation = cor_matrix[high_cor_pairs]
+    )
+    # Remove duplicates (since correlation matrix is symmetric)
+    high_cor_df <- high_cor_df[high_cor_df$Var1 < high_cor_df$Var2, ]
+    high_cor_df <- high_cor_df[order(-abs(high_cor_df$Correlation)), ]
+    print(high_cor_df)
+  } else {
+    cat("\nNo highly correlated pairs found (|r| > 0.7)\n")
+  }
+} else {
+  cat("No numeric variables found for correlation analysis.\n")
+}
+```
+
 **Data Overview**
 
 ```{r variable-types}

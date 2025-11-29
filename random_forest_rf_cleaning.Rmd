@@ -1,0 +1,130 @@
+---
+title: "Random Forest Models - RF-Optimized Data Cleaning"
+author: "Samuel Kelly"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Load Libraries
+
+```{r libraries}
+library(randomForest)
+library(caret)
+library(pROC)
+```
+
+## Load and Clean Data
+
+```{r load-data}
+# Load raw data
+train_raw <- read.csv("SkinCancerTrain.csv")
+test_raw <- read.csv("SkinCancerTestNoY.csv")
+
+# Source RF-specific cleaning script
+source("clean_data_rf.R")
+
+# Clean the data
+cleaned_data <- clean_skin_cancer_data_rf(train_raw, test_raw)
+train <- cleaned_data$train
+test <- cleaned_data$test
+
+# Check dimensions
+cat("Training set dimensions:", dim(train), "\n")
+cat("Test set dimensions:", dim(test), "\n")
+```
+
+## Prepare Data for Modeling
+
+```{r prepare-data}
+# Extract target variable
+y_train <- train$Cancer
+X_train <- train[, !names(train) %in% c("Cancer", "X")]
+
+# Test set doesn't have Cancer variable, so just remove X if it exists
+X_test <- test[, !names(test) %in% c("X")]
+
+# Convert target to factor if needed
+y_train <- as.factor(y_train)
+
+cat("Training features:", ncol(X_train), "\n")
+cat("Training samples:", nrow(X_train), "\n")
+cat("Test samples:", nrow(X_test), "\n")
+cat("Class distribution:\n")
+print(table(y_train))
+
+# Check data types
+cat("\nFeature types:\n")
+cat("Numeric features:", sum(sapply(X_train, is.numeric)), "\n")
+cat("Factor features:", sum(sapply(X_train, is.factor)), "\n")
+```
+
+## Random Forest Model - All Features
+
+```{r rf-all-features}
+# Train random forest model with all features
+set.seed(42)
+rf_model <- randomForest(
+  x = X_train,
+  y = y_train,
+  ntree = 500,
+  mtry = sqrt(ncol(X_train)),
+  importance = TRUE
+)
+
+# Print model summary
+print(rf_model)
+
+# Variable importance plot
+varImpPlot(rf_model, main = "Random Forest - Variable Importance (All Features)")
+```
+
+## Model Performance on Training Data
+
+```{r train-evaluation}
+# Make predictions on training set
+train_pred <- predict(rf_model, X_train, type = "response")
+train_pred_proba <- predict(rf_model, X_train, type = "prob")
+
+# Confusion Matrix
+cat("=== Confusion Matrix ===\n")
+cm <- confusionMatrix(train_pred, y_train)
+print(cm)
+
+# Extract metrics
+accuracy <- cm$overall["Accuracy"]
+cat("\n=== Performance Metrics ===\n")
+cat("Accuracy:", round(accuracy, 4), "\n")
+cat("OOB Error Rate:", round(rf_model$err.rate[nrow(rf_model$err.rate), "OOB"], 5), "\n")
+
+# Per-class metrics
+cat("\n=== Per-Class Metrics ===\n")
+# Extract specific metrics (byClass is typically a named vector)
+metrics_to_show <- c("Sensitivity", "Specificity", "Pos Pred Value", "Neg Pred Value", "F1")
+available_metrics <- metrics_to_show[metrics_to_show %in% names(cm$byClass)]
+if(length(available_metrics) > 0) {
+  metrics_df <- data.frame(
+    Metric = available_metrics,
+    Value = round(cm$byClass[available_metrics], 4)
+  )
+  print(metrics_df)
+} else {
+  # Print all available metrics
+  cat("Available metrics:\n")
+  print(cm$byClass)
+}
+
+# ROC Curve and AUC
+roc_obj <- roc(y_train, train_pred_proba[, "Malignant"])
+auc_value <- auc(roc_obj)
+cat("\n=== ROC-AUC ===\n")
+cat("AUC:", round(as.numeric(auc_value), 4), "\n")
+
+# Plot ROC curve
+plot(roc_obj, main = "ROC Curve - Training Data", 
+     print.auc = TRUE, legacy.axes = TRUE)
+```
+

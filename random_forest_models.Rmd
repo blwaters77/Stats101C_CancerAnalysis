@@ -1,0 +1,246 @@
+---
+title: "Random Forest Models for Skin Cancer Prediction"
+author: "Samuel Kelly"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Load and Clean Data
+
+```{r load-data}
+# Load raw data
+train_raw <- read.csv("SkinCancerTrain.csv")
+test_raw <- read.csv("SkinCancerTestNoY.csv")
+
+# Source cleaning script
+source("clean_data.R")
+
+# Clean the data
+cleaned_data <- clean_skin_cancer_data(train_raw, test_raw)
+train <- cleaned_data$train
+test <- cleaned_data$test
+
+# Check dimensions
+cat("Training set dimensions:", dim(train), "\n")
+cat("Test set dimensions:", dim(test), "\n")
+```
+
+## Prepare Data for Modeling
+
+```{r prepare-data}
+# Extract target variable
+y_train <- train$Cancer
+X_train <- train[, !names(train) %in% c("Cancer", "X")]
+
+# Test set doesn't have Cancer variable, so just remove X if it exists
+X_test <- test[, !names(test) %in% c("X")]
+
+# Convert target to factor if needed
+y_train <- as.factor(y_train)
+
+cat("Training features:", ncol(X_train), "\n")
+cat("Training samples:", nrow(X_train), "\n")
+cat("Test samples:", nrow(X_test), "\n")
+cat("Class distribution:\n")
+print(table(y_train))
+```
+
+## Random Forest Model - Variable Importance
+
+```{r rf-variable-importance}
+library(randomForest)
+
+# Train random forest model
+set.seed(42)
+rf_model <- randomForest(
+  x = X_train,
+  y = y_train,
+  ntree = 500,
+  mtry = sqrt(ncol(X_train)),
+  importance = TRUE
+)
+
+
+```
+
+```{r}
+imp <- importance(rf_model)
+imp_df <- data.frame(
+  Variable = rownames(imp),
+  MeanDecreaseGini = imp[, "MeanDecreaseGini"]
+)
+
+library(dplyr)
+library(ggplot2)
+
+topN <- 30   # choose 10, 20, etc.
+
+imp_df %>%
+  arrange(desc(MeanDecreaseGini)) %>%
+  slice(1:topN) %>%
+  ggplot(aes(x = reorder(Variable, MeanDecreaseGini), 
+             y = MeanDecreaseGini)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  theme_bw() +
+  labs(title = "Random Forest Variable Importance (Top 20)",
+       x = "Variable",
+       y = "Mean Decrease Gini")
+
+```
+
+## Model Performance on Training Data
+
+```{r train-evaluation}
+library(caret)
+library(pROC)
+
+# Make predictions on training set
+train_pred <- predict(rf_model, X_train, type = "response")
+train_pred_proba <- predict(rf_model, X_train, type = "prob")
+
+# Confusion Matrix
+cat("=== Confusion Matrix ===\n")
+cm <- confusionMatrix(train_pred, y_train)
+print(cm)
+
+# Extract metrics
+accuracy <- cm$overall["Accuracy"]
+cat("\n=== Performance Metrics ===\n")
+cat("Accuracy:", round(accuracy, 4), "\n")
+cat("OOB Error Rate:", round(rf_model$err.rate[nrow(rf_model$err.rate), "OOB"], 5), "\n")
+
+# Per-class metrics
+cat("\n=== Per-Class Metrics ===\n")
+print(cm$byClass[, c("Sensitivity", "Specificity", "Precision", "Recall", "F1")])
+
+# ROC Curve and AUC
+roc_obj <- roc(y_train, train_pred_proba[, "Malignant"])
+auc_value <- auc(roc_obj)
+cat("\n=== ROC-AUC ===\n")
+cat("AUC:", round(as.numeric(auc_value), 4), "\n")
+
+# Plot ROC curve
+plot(roc_obj, main = "ROC Curve - Training Data", 
+     print.auc = TRUE, legacy.axes = TRUE)
+```
+
+## Optimized Random Forest Model
+
+```{r optimized-rf}
+# Extract top 30 features based on importance
+top_20_features <- head(imp_df[order(-imp_df$MeanDecreaseGini), ], 20)$Variable
+
+cat("Top 30 features selected:\n")
+print(top_20_features)
+
+# Create reduced feature sets
+X_train_reduced <- X_train[, top_20_features]
+X_test_reduced <- X_test[, top_20_features]
+
+cat("\nReduced feature set dimensions:\n")
+cat("Training:", dim(X_train_reduced), "\n")
+cat("Test:", dim(X_test_reduced), "\n")
+
+# Quick mtry tuning using tuneRF (less intensive than grid search)
+# This tests a few mtry values and finds the best one
+set.seed(42)
+mtry_tune <- tuneRF(
+  x = X_train_reduced,
+  y = y_train,
+  ntreeTry = 500,  # Use fewer trees for tuning to save time
+  stepFactor = 1.5,  # Test mtry values: sqrt, sqrt*1.5, sqrt*2.25, etc.
+  improve = 0.01,  # Stop if improvement < 1%
+  trace = TRUE,
+  plot = TRUE
+)
+
+# Get best mtry (lowest OOB error)
+best_mtry <- mtry_tune[which.min(mtry_tune[,2]), 1]
+cat("\nBest mtry from tuning:", best_mtry, "\n")
+
+# Train optimized model with top 30 features
+set.seed(42)
+rf_optimized <- randomForest(
+  x = X_train_reduced,
+  y = y_train,
+  ntree = 2000,
+  mtry = best_mtry,
+  importance = TRUE
+)
+
+cat("\nOptimized Model Summary:\n")
+print(rf_optimized)
+```
+
+## Optimized Model Performance
+
+```{r optimized-evaluation}
+# Make predictions on training set
+train_pred_opt <- predict(rf_optimized, X_train_reduced, type = "response")
+train_pred_proba_opt <- predict(rf_optimized, X_train_reduced, type = "prob")
+
+# Confusion Matrix
+cat("=== Optimized Model - Confusion Matrix ===\n")
+cm_opt <- confusionMatrix(train_pred_opt, y_train)
+print(cm_opt)
+
+# Extract metrics
+accuracy_opt <- cm_opt$overall["Accuracy"]
+cat("\n=== Performance Metrics ===\n")
+cat("Accuracy:", round(accuracy_opt, 4), "\n")
+cat("OOB Error Rate:", round(rf_optimized$err.rate[nrow(rf_optimized$err.rate), "OOB"], 5), "\n")
+
+# Compare with baseline
+cat("\n=== Model Comparison ===\n")
+comparison <- data.frame(
+  Model = c("Baseline (All Features)", "Optimized (Top 30 Features)"),
+  Accuracy = c(round(accuracy, 4), round(accuracy_opt, 4)),
+  OOB_Error = c(round(rf_model$err.rate[nrow(rf_model$err.rate), "OOB"], 5),
+                round(rf_optimized$err.rate[nrow(rf_optimized$err.rate), "OOB"], 5)),
+  N_Trees = c(500, 2000),
+  Mtry = c(round(sqrt(ncol(X_train))), best_mtry),
+  N_Features = c(ncol(X_train), ncol(X_train_reduced))
+)
+print(comparison)
+
+# ROC Curve
+roc_obj_opt <- roc(y_train, train_pred_proba_opt[, "Malignant"])
+auc_value_opt <- auc(roc_obj_opt)
+cat("\n=== ROC-AUC ===\n")
+cat("AUC:", round(as.numeric(auc_value_opt), 4), "\n")
+
+# Plot ROC curve comparison
+plot(roc_obj, col = "blue", main = "ROC Curve Comparison", 
+     print.auc = TRUE, legacy.axes = TRUE, print.auc.x = 0.5, print.auc.y = 0.4)
+plot(roc_obj_opt, col = "red", add = TRUE, print.auc = TRUE, 
+     print.auc.x = 0.5, print.auc.y = 0.3)
+legend("bottomright", legend = c("Baseline", "Optimized"), 
+       col = c("blue", "red"), lwd = 2)
+```
+
+```{r optimized-submission}
+# Make predictions on test set with optimized model
+test_pred_opt <- predict(rf_optimized, X_test_reduced, type = "response")
+
+
+# Create submission dataframe with optimized predictions
+submission_class_opt <- data.frame(
+  ID = submission_id,
+  Cancer = test_pred_opt
+)
+
+write.csv(submission_class_opt, "rf_2.csv", row.names = FALSE)
+
+cat("Optimized submission file created: submission_optimized.csv\n")
+cat("Number of predictions:", nrow(submission_class_opt), "\n")
+cat("Prediction distribution:\n")
+print(table(test_pred_opt))
+```
+
+
+
