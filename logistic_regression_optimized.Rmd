@@ -1,0 +1,671 @@
+---
+title: "Optimized Logistic Regression for Skin Cancer Prediction"
+author: "Samuel Kelly"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, cache = TRUE)
+```
+
+# Introduction
+
+This document implements an extensively optimized logistic regression model for skin cancer prediction. We employ:
+
+- **Advanced imputation**: MICE (Multivariate Imputation by Chained Equations)
+- **Feature engineering**: Polynomial features, splines, interaction terms
+- **Variable selection**: LASSO, Ridge, Elastic Net, Stepwise selection
+- **Cross-validation**: K-fold CV for model tuning and evaluation
+- **Hyperparameter tuning**: Grid search for optimal regularization
+
+# Setup and Data Loading
+
+```{r libraries}
+# Install and load required packages
+required_packages <- c("glmnet", "caret", "mice", "splines", "pROC", "MASS",
+                       "car", "ggplot2", "dplyr", "tidyr", "corrplot")
+
+for (pkg in required_packages) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+    library(pkg, character.only = TRUE)
+  }
+}
+```
+
+```{r load-data}
+# Load raw data
+train_raw <- read.csv("SkinCancerTrain.csv")
+test_raw <- read.csv("SkinCancerTestNoY.csv")
+
+cat("Raw training dimensions:", dim(train_raw), "\n")
+cat("Raw test dimensions:", dim(test_raw), "\n")
+
+# Check class distribution
+cat("\nTarget variable distribution:\n")
+print(table(train_raw$Cancer))
+print(prop.table(table(train_raw$Cancer)))
+```
+
+# Data Preprocessing
+
+```{r data-cleaning}
+# Source the advanced cleaning function
+source("clean_data_logistic.R")
+
+# Apply comprehensive cleaning with all features enabled
+cleaned_data <- clean_skin_cancer_logistic(
+  train = train_raw,
+  test = test_raw,
+  imputation_method = "simple",  # Use "mice" for more advanced imputation (slower)
+  add_polynomials = TRUE,
+  add_interactions = TRUE,
+  add_splines = TRUE,
+  scale_features = TRUE
+)
+
+train <- cleaned_data$train
+test <- cleaned_data$test
+
+# Prepare data for modeling
+# Convert Cancer to binary (0 = Benign, 1 = Malignant)
+train$Cancer_binary <- as.numeric(train$Cancer == "Malignant")
+
+# Remove original Cancer and ID columns
+train_model <- train[, !(names(train) %in% c("Cancer", "X"))]
+test_model <- test[, !(names(test) %in% c("Cancer", "X"))]
+
+# Store test IDs for submission
+test_ids <- test$X
+
+# Separate predictors and response
+X_train <- as.matrix(train_model[, names(train_model) != "Cancer_binary"])
+y_train <- train_model$Cancer_binary
+
+X_test <- as.matrix(test_model)
+
+cat("\nFinal modeling data dimensions:\n")
+cat("Training predictors:", dim(X_train), "\n")
+cat("Test predictors:", dim(X_test), "\n")
+cat("Number of features:", ncol(X_train), "\n")
+```
+
+# Exploratory Data Analysis
+
+```{r eda-correlations, fig.width=10, fig.height=10}
+# Correlation analysis for numeric predictors
+numeric_predictors <- train_model[, sapply(train_model, is.numeric) &
+                                   names(train_model) != "Cancer_binary"]
+
+if(ncol(numeric_predictors) > 0) {
+  cor_matrix <- cor(numeric_predictors, use = "pairwise.complete.obs")
+
+  # Find highly correlated pairs
+  high_cor <- which(abs(cor_matrix) > 0.8 & abs(cor_matrix) < 1, arr.ind = TRUE)
+  if(nrow(high_cor) > 0) {
+    cat("\nHighly correlated feature pairs (|r| > 0.8):\n")
+    high_cor_df <- data.frame(
+      Var1 = rownames(cor_matrix)[high_cor[, 1]],
+      Var2 = colnames(cor_matrix)[high_cor[, 2]],
+      Correlation = cor_matrix[high_cor]
+    )
+    high_cor_df <- high_cor_df[high_cor_df$Var1 < high_cor_df$Var2, ]
+    print(head(high_cor_df[order(-abs(high_cor_df$Correlation)), ], 20))
+  }
+
+  # Plot correlation matrix (sample if too many features)
+  if(ncol(cor_matrix) > 50) {
+    # Select top 50 variables with highest correlation to target
+    cor_with_target <- abs(cor(cbind(numeric_predictors, Cancer = y_train),
+                                use = "pairwise.complete.obs")[, "Cancer"])
+    top_vars <- names(sort(cor_with_target, decreasing = TRUE)[1:50])
+    cor_matrix_plot <- cor_matrix[top_vars, top_vars]
+  } else {
+    cor_matrix_plot <- cor_matrix
+  }
+
+  corrplot(cor_matrix_plot, method = "color", type = "upper",
+           tl.cex = 0.5, tl.col = "black",
+           title = "Feature Correlation Matrix")
+}
+```
+
+```{r eda-feature-importance}
+# Quick univariate feature importance using correlation with target
+feature_cors <- apply(X_train, 2, function(x) {
+  abs(cor(x, y_train, use = "pairwise.complete.obs"))
+})
+
+feature_importance <- data.frame(
+  Feature = names(feature_cors),
+  Correlation = feature_cors
+) %>%
+  arrange(desc(Correlation)) %>%
+  head(30)
+
+cat("\nTop 30 features by univariate correlation with target:\n")
+print(feature_importance)
+
+# Plot top 20
+ggplot(head(feature_importance, 20), aes(x = reorder(Feature, Correlation), y = Correlation)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Top 20 Features by Correlation with Target",
+       x = "Feature", y = "Absolute Correlation") +
+  theme_minimal()
+```
+
+# Model 1: Standard Logistic Regression
+
+```{r logistic-standard}
+cat("\n=======================================================================\n")
+cat("Model 1: Standard Logistic Regression (No Regularization)\n")
+cat("=======================================================================\n")
+
+# Fit standard logistic regression
+model_standard <- glm(Cancer_binary ~ ., data = train_model, family = binomial)
+
+# Summary
+cat("\nModel Summary:\n")
+print(summary(model_standard))
+
+# Training performance
+train_probs_standard <- predict(model_standard, type = "response")
+train_preds_standard <- ifelse(train_probs_standard > 0.5, 1, 0)
+train_accuracy_standard <- mean(train_preds_standard == y_train)
+
+cat("\nTraining Accuracy:", round(train_accuracy_standard, 4), "\n")
+
+# ROC-AUC
+train_roc_standard <- roc(y_train, train_probs_standard, quiet = TRUE)
+cat("Training AUC:", round(auc(train_roc_standard), 4), "\n")
+
+# VIF for multicollinearity check (only if model converges well)
+if(model_standard$converged) {
+  cat("\nChecking multicollinearity (VIF)...\n")
+  tryCatch({
+    vif_values <- vif(model_standard)
+    high_vif <- vif_values[vif_values > 10]
+    if(length(high_vif) > 0) {
+      cat("Variables with high VIF (>10):\n")
+      print(sort(high_vif, decreasing = TRUE))
+    } else {
+      cat("No severe multicollinearity detected (all VIF < 10)\n")
+    }
+  }, error = function(e) {
+    cat("Could not compute VIF:", e$message, "\n")
+  })
+}
+```
+
+# Model 2: LASSO Logistic Regression
+
+```{r lasso-cv}
+cat("\n=======================================================================\n")
+cat("Model 2: LASSO Logistic Regression (L1 Regularization)\n")
+cat("=======================================================================\n")
+
+# Cross-validation to find optimal lambda
+set.seed(123)
+cv_lasso <- cv.glmnet(X_train, y_train, family = "binomial", alpha = 1,
+                      nfolds = 10, type.measure = "auc")
+
+cat("\nOptimal lambda (min):", cv_lasso$lambda.min, "\n")
+cat("Optimal lambda (1se):", cv_lasso$lambda.1se, "\n")
+
+# Plot CV curve
+plot(cv_lasso, main = "LASSO Cross-Validation Curve")
+
+# Fit LASSO with optimal lambda
+model_lasso_min <- glmnet(X_train, y_train, family = "binomial",
+                           alpha = 1, lambda = cv_lasso$lambda.min)
+model_lasso_1se <- glmnet(X_train, y_train, family = "binomial",
+                           alpha = 1, lambda = cv_lasso$lambda.1se)
+
+# Number of selected features
+coef_lasso_min <- coef(model_lasso_min)
+coef_lasso_1se <- coef(model_lasso_1se)
+n_features_min <- sum(coef_lasso_min != 0) - 1  # Exclude intercept
+n_features_1se <- sum(coef_lasso_1se != 0) - 1
+
+cat("\nFeatures selected (lambda.min):", n_features_min, "\n")
+cat("Features selected (lambda.1se):", n_features_1se, "\n")
+
+# Training performance (lambda.min)
+train_probs_lasso <- predict(model_lasso_min, newx = X_train, type = "response")
+train_preds_lasso <- ifelse(train_probs_lasso > 0.5, 1, 0)
+train_accuracy_lasso <- mean(train_preds_lasso == y_train)
+
+cat("\nTraining Accuracy (lambda.min):", round(train_accuracy_lasso, 4), "\n")
+
+train_roc_lasso <- roc(y_train, train_probs_lasso, quiet = TRUE)
+cat("Training AUC (lambda.min):", round(auc(train_roc_lasso), 4), "\n")
+
+# Display top selected features
+cat("\nTop 30 features by absolute coefficient (lambda.min):\n")
+coef_df <- data.frame(
+  Feature = rownames(coef_lasso_min),
+  Coefficient = as.vector(coef_lasso_min)
+) %>%
+  filter(Feature != "(Intercept)", Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient))) %>%
+  head(30)
+print(coef_df)
+```
+
+# Model 3: Ridge Logistic Regression
+
+```{r ridge-cv}
+cat("\n=======================================================================\n")
+cat("Model 3: Ridge Logistic Regression (L2 Regularization)\n")
+cat("=======================================================================\n")
+
+# Cross-validation for Ridge
+set.seed(123)
+cv_ridge <- cv.glmnet(X_train, y_train, family = "binomial", alpha = 0,
+                      nfolds = 10, type.measure = "auc")
+
+cat("\nOptimal lambda (min):", cv_ridge$lambda.min, "\n")
+cat("Optimal lambda (1se):", cv_ridge$lambda.1se, "\n")
+
+# Plot CV curve
+plot(cv_ridge, main = "Ridge Cross-Validation Curve")
+
+# Fit Ridge with optimal lambda
+model_ridge_min <- glmnet(X_train, y_train, family = "binomial",
+                          alpha = 0, lambda = cv_ridge$lambda.min)
+
+# Training performance
+train_probs_ridge <- predict(model_ridge_min, newx = X_train, type = "response")
+train_preds_ridge <- ifelse(train_probs_ridge > 0.5, 1, 0)
+train_accuracy_ridge <- mean(train_preds_ridge == y_train)
+
+cat("\nTraining Accuracy:", round(train_accuracy_ridge, 4), "\n")
+
+train_roc_ridge <- roc(y_train, train_probs_ridge, quiet = TRUE)
+cat("Training AUC:", round(auc(train_roc_ridge), 4), "\n")
+
+# Display top features by coefficient magnitude
+coef_ridge <- coef(model_ridge_min)
+cat("\nTop 30 features by absolute coefficient:\n")
+coef_ridge_df <- data.frame(
+  Feature = rownames(coef_ridge),
+  Coefficient = as.vector(coef_ridge)
+) %>%
+  filter(Feature != "(Intercept)") %>%
+  arrange(desc(abs(Coefficient))) %>%
+  head(30)
+print(coef_ridge_df)
+```
+
+# Model 4: Elastic Net Logistic Regression
+
+```{r elastic-net-cv}
+cat("\n=======================================================================\n")
+cat("Model 4: Elastic Net Logistic Regression (L1 + L2)\n")
+cat("=======================================================================\n")
+
+# Grid search over alpha values
+alpha_grid <- seq(0.1, 0.9, by = 0.1)
+elastic_results <- data.frame()
+
+set.seed(123)
+for(alpha_val in alpha_grid) {
+  cv_elastic <- cv.glmnet(X_train, y_train, family = "binomial",
+                          alpha = alpha_val, nfolds = 10, type.measure = "auc")
+
+  elastic_results <- rbind(elastic_results, data.frame(
+    alpha = alpha_val,
+    lambda_min = cv_elastic$lambda.min,
+    lambda_1se = cv_elastic$lambda.1se,
+    auc_min = max(cv_elastic$cvm),
+    auc_1se = cv_elastic$cvm[cv_elastic$lambda == cv_elastic$lambda.1se]
+  ))
+}
+
+cat("\nElastic Net Grid Search Results:\n")
+print(elastic_results)
+
+# Select best alpha
+best_alpha <- elastic_results$alpha[which.max(elastic_results$auc_min)]
+cat("\nBest alpha:", best_alpha, "\n")
+
+# Refit with best alpha
+cv_elastic_best <- cv.glmnet(X_train, y_train, family = "binomial",
+                             alpha = best_alpha, nfolds = 10, type.measure = "auc")
+
+cat("Optimal lambda (min):", cv_elastic_best$lambda.min, "\n")
+
+# Fit Elastic Net with optimal parameters
+model_elastic <- glmnet(X_train, y_train, family = "binomial",
+                        alpha = best_alpha, lambda = cv_elastic_best$lambda.min)
+
+# Number of selected features
+coef_elastic <- coef(model_elastic)
+n_features_elastic <- sum(coef_elastic != 0) - 1
+cat("Features selected:", n_features_elastic, "\n")
+
+# Training performance
+train_probs_elastic <- predict(model_elastic, newx = X_train, type = "response")
+train_preds_elastic <- ifelse(train_probs_elastic > 0.5, 1, 0)
+train_accuracy_elastic <- mean(train_preds_elastic == y_train)
+
+cat("\nTraining Accuracy:", round(train_accuracy_elastic, 4), "\n")
+
+train_roc_elastic <- roc(y_train, train_probs_elastic, quiet = TRUE)
+cat("Training AUC:", round(auc(train_roc_elastic), 4), "\n")
+```
+
+# Model 5: Stepwise Selection
+
+```{r stepwise-selection}
+cat("\n=======================================================================\n")
+cat("Model 5: Stepwise Variable Selection\n")
+cat("=======================================================================\n")
+
+# Start with intercept-only model
+model_null <- glm(Cancer_binary ~ 1, data = train_model, family = binomial)
+
+# Full model (may not converge with all features)
+# Use a subset of top features to make stepwise feasible
+top_features <- head(feature_importance$Feature, 50)
+formula_subset <- as.formula(paste("Cancer_binary ~",
+                                   paste(top_features, collapse = " + ")))
+
+model_full_subset <- glm(formula_subset, data = train_model, family = binomial)
+
+# Stepwise selection (forward-backward)
+cat("\nRunning stepwise selection (this may take a while)...\n")
+model_stepwise <- stepAIC(model_null, scope = list(lower = model_null,
+                                                     upper = model_full_subset),
+                          direction = "both", trace = 0)
+
+cat("\nStepwise model summary:\n")
+print(summary(model_stepwise))
+
+# Training performance
+train_probs_stepwise <- predict(model_stepwise, type = "response")
+train_preds_stepwise <- ifelse(train_probs_stepwise > 0.5, 1, 0)
+train_accuracy_stepwise <- mean(train_preds_stepwise == y_train)
+
+cat("\nTraining Accuracy:", round(train_accuracy_stepwise, 4), "\n")
+
+train_roc_stepwise <- roc(y_train, train_probs_stepwise, quiet = TRUE)
+cat("Training AUC:", round(auc(train_roc_stepwise), 4), "\n")
+
+cat("\nNumber of features selected:", length(coef(model_stepwise)) - 1, "\n")
+```
+
+# Model Comparison and Cross-Validation
+
+```{r cv-comparison}
+cat("\n=======================================================================\n")
+cat("K-Fold Cross-Validation Comparison\n")
+cat("=======================================================================\n")
+
+# Function for K-fold CV
+k_fold_cv <- function(X, y, k = 10, alpha, lambda) {
+  set.seed(123)
+  n <- length(y)
+  fold_ids <- sample(rep(1:k, length.out = n))
+
+  cv_results <- sapply(1:k, function(fold) {
+    train_idx <- fold_ids != fold
+    test_idx <- fold_ids == fold
+
+    X_train_fold <- X[train_idx, ]
+    y_train_fold <- y[train_idx]
+    X_test_fold <- X[test_idx, ]
+    y_test_fold <- y[test_idx]
+
+    model <- glmnet(X_train_fold, y_train_fold, family = "binomial",
+                    alpha = alpha, lambda = lambda)
+    pred_probs <- predict(model, newx = X_test_fold, type = "response")
+
+    auc_val <- auc(roc(y_test_fold, pred_probs, quiet = TRUE))
+    return(auc_val)
+  })
+
+  return(cv_results)
+}
+
+# Perform CV for each model
+cv_lasso_results <- k_fold_cv(X_train, y_train, k = 10,
+                               alpha = 1, lambda = cv_lasso$lambda.min)
+cv_ridge_results <- k_fold_cv(X_train, y_train, k = 10,
+                               alpha = 0, lambda = cv_ridge$lambda.min)
+cv_elastic_results <- k_fold_cv(X_train, y_train, k = 10,
+                                 alpha = best_alpha, lambda = cv_elastic_best$lambda.min)
+
+# Compile results
+cv_summary <- data.frame(
+  Model = c("LASSO", "Ridge", "Elastic Net"),
+  Mean_AUC = c(mean(cv_lasso_results), mean(cv_ridge_results), mean(cv_elastic_results)),
+  SD_AUC = c(sd(cv_lasso_results), sd(cv_ridge_results), sd(cv_elastic_results)),
+  Min_AUC = c(min(cv_lasso_results), min(cv_ridge_results), min(cv_elastic_results)),
+  Max_AUC = c(max(cv_lasso_results), max(cv_ridge_results), max(cv_elastic_results))
+)
+
+cat("\n10-Fold Cross-Validation Results:\n")
+print(cv_summary)
+
+# Plot CV results
+cv_data <- data.frame(
+  Model = rep(c("LASSO", "Ridge", "Elastic Net"), each = 10),
+  AUC = c(cv_lasso_results, cv_ridge_results, cv_elastic_results)
+)
+
+ggplot(cv_data, aes(x = Model, y = AUC, fill = Model)) +
+  geom_boxplot() +
+  labs(title = "10-Fold Cross-Validation AUC Comparison",
+       y = "AUC") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Final Model Selection and Predictions
+
+```{r final-model}
+cat("\n=======================================================================\n")
+cat("Final Model Selection\n")
+cat("=======================================================================\n")
+
+# Select best model based on CV performance
+best_model_name <- cv_summary$Model[which.max(cv_summary$Mean_AUC)]
+cat("\nBest model:", best_model_name, "\n")
+
+# Use the best performing model for final predictions
+if(best_model_name == "LASSO") {
+  final_model <- model_lasso_min
+  final_alpha <- 1
+  final_lambda <- cv_lasso$lambda.min
+} else if(best_model_name == "Ridge") {
+  final_model <- model_ridge_min
+  final_alpha <- 0
+  final_lambda <- cv_ridge$lambda.min
+} else {
+  final_model <- model_elastic
+  final_alpha <- best_alpha
+  final_lambda <- cv_elastic_best$lambda.min
+}
+
+cat("Final model parameters:\n")
+cat("  Alpha:", final_alpha, "\n")
+cat("  Lambda:", final_lambda, "\n")
+
+# Make predictions on test set
+test_probs <- predict(final_model, newx = X_test, type = "response")
+test_preds <- ifelse(test_probs > 0.5, "Malignant", "Benign")
+
+# Create submission dataframe
+submission <- data.frame(
+  X = test_ids,
+  Cancer = test_preds
+)
+
+cat("\nPrediction distribution:\n")
+print(table(submission$Cancer))
+print(prop.table(table(submission$Cancer)))
+
+# Save predictions
+write.csv(submission, "logistic_predictions.csv", row.names = FALSE)
+cat("\nPredictions saved to 'logistic_predictions.csv'\n")
+```
+
+# Additional Analysis: Feature Importance
+
+```{r feature-importance-final}
+cat("\n=======================================================================\n")
+cat("Feature Importance from Final Model\n")
+cat("=======================================================================\n")
+
+# Extract coefficients
+final_coefs <- coef(final_model)
+coef_importance <- data.frame(
+  Feature = rownames(final_coefs),
+  Coefficient = as.vector(final_coefs)
+) %>%
+  filter(Feature != "(Intercept)", Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient)))
+
+cat("\nNumber of non-zero coefficients:", nrow(coef_importance), "\n\n")
+
+cat("Top 30 most important features:\n")
+print(head(coef_importance, 30))
+
+# Plot top 20 features
+if(nrow(coef_importance) >= 20) {
+  top20 <- head(coef_importance, 20)
+
+  ggplot(top20, aes(x = reorder(Feature, abs(Coefficient)),
+                     y = Coefficient, fill = Coefficient > 0)) +
+    geom_bar(stat = "identity") +
+    coord_flip() +
+    scale_fill_manual(values = c("steelblue", "coral"),
+                      labels = c("Negative", "Positive")) +
+    labs(title = "Top 20 Features by Coefficient Magnitude",
+         x = "Feature", y = "Coefficient", fill = "Effect") +
+    theme_minimal()
+}
+```
+
+# ROC Curve Comparison
+
+```{r roc-comparison}
+cat("\n=======================================================================\n")
+cat("ROC Curve Comparison\n")
+cat("=======================================================================\n")
+
+# Plot ROC curves for all models
+plot(train_roc_lasso, col = "red", main = "ROC Curves - Training Set")
+plot(train_roc_ridge, col = "blue", add = TRUE)
+plot(train_roc_elastic, col = "green", add = TRUE)
+legend("bottomright", legend = c(
+  paste("LASSO (AUC =", round(auc(train_roc_lasso), 3), ")"),
+  paste("Ridge (AUC =", round(auc(train_roc_ridge), 3), ")"),
+  paste("Elastic Net (AUC =", round(auc(train_roc_elastic), 3), ")")
+), col = c("red", "blue", "green"), lwd = 2)
+```
+
+# Model Diagnostics
+
+```{r diagnostics}
+cat("\n=======================================================================\n")
+cat("Model Diagnostics\n")
+cat("=======================================================================\n")
+
+# Training predictions from final model
+train_probs_final <- predict(final_model, newx = X_train, type = "response")
+
+# Calibration plot
+calibration_data <- data.frame(
+  Predicted = train_probs_final,
+  Actual = y_train
+)
+
+# Bin predictions
+calibration_data$bin <- cut(calibration_data$Predicted, breaks = 10)
+
+calibration_summary <- calibration_data %>%
+  group_by(bin) %>%
+  summarise(
+    Mean_Predicted = mean(Predicted),
+    Mean_Actual = mean(Actual),
+    Count = n()
+  )
+
+ggplot(calibration_summary, aes(x = Mean_Predicted, y = Mean_Actual)) +
+  geom_point(aes(size = Count)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  labs(title = "Calibration Plot",
+       x = "Mean Predicted Probability",
+       y = "Observed Frequency") +
+  theme_minimal()
+
+# Distribution of predicted probabilities
+ggplot(data.frame(Probability = train_probs_final, Outcome = factor(y_train)),
+       aes(x = Probability, fill = Outcome)) +
+  geom_histogram(alpha = 0.6, position = "identity", bins = 50) +
+  labs(title = "Distribution of Predicted Probabilities",
+       x = "Predicted Probability", y = "Count") +
+  scale_fill_manual(values = c("steelblue", "coral"),
+                    labels = c("Benign", "Malignant")) +
+  theme_minimal()
+```
+
+# Summary
+
+```{r summary}
+cat("\n=======================================================================\n")
+cat("FINAL SUMMARY\n")
+cat("=======================================================================\n")
+
+cat("\nModel Performance Summary:\n")
+summary_table <- data.frame(
+  Model = c("Standard GLM", "LASSO", "Ridge", "Elastic Net", "Stepwise"),
+  Training_Accuracy = c(
+    train_accuracy_standard,
+    train_accuracy_lasso,
+    train_accuracy_ridge,
+    train_accuracy_elastic,
+    train_accuracy_stepwise
+  ),
+  Training_AUC = c(
+    auc(train_roc_standard),
+    auc(train_roc_lasso),
+    auc(train_roc_ridge),
+    auc(train_roc_elastic),
+    auc(train_roc_stepwise)
+  ),
+  N_Features = c(
+    length(coef(model_standard)) - 1,
+    sum(coef(model_lasso_min) != 0) - 1,
+    ncol(X_train),  # Ridge doesn't zero out features
+    sum(coef(model_elastic) != 0) - 1,
+    length(coef(model_stepwise)) - 1
+  )
+)
+
+print(summary_table)
+
+cat("\n=======================================================================\n")
+cat("Best Model:", best_model_name, "\n")
+cat("Cross-Validation AUC:", round(max(cv_summary$Mean_AUC), 4), "±",
+    round(cv_summary$SD_AUC[which.max(cv_summary$Mean_AUC)], 4), "\n")
+cat("Number of Features:", sum(coef(final_model) != 0) - 1, "\n")
+cat("=======================================================================\n")
+
+cat("\nPredictions saved to: logistic_predictions.csv\n")
+cat("\nAnalysis complete!\n")
+```
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```
