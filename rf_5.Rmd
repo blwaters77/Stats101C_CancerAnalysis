@@ -1,0 +1,420 @@
+---
+title: "Random Forest Model - Advanced Tuning (RF v5)"
+author: "Samuel Kelly"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Load Libraries
+
+```{r libraries}
+library(randomForest)
+library(caret)
+library(pROC)
+library(dplyr)
+library(ggplot2)
+```
+
+## Load and Clean Data
+
+```{r load-data}
+# Load raw data
+train_raw <- read.csv("SkinCancerTrain.csv")
+test_raw <- read.csv("SkinCancerTestNoY.csv")
+
+# Source RF-specific cleaning script
+source("clean_data_rf.R")
+
+# Clean the data
+cleaned_data <- clean_skin_cancer_data_rf(train_raw, test_raw)
+train <- cleaned_data$train
+test <- cleaned_data$test
+
+cat("Training set dimensions:", dim(train), "\n")
+cat("Test set dimensions:", dim(test), "\n")
+```
+
+## Add Ratio Features
+
+```{r ratio-features}
+# Function to safely create ratio features (avoid division by zero)
+safe_ratio <- function(numerator, denominator, default_value = 0) {
+  ratio <- numerator / denominator
+  ratio[is.infinite(ratio) | is.nan(ratio)] <- default_value
+  return(ratio)
+}
+
+# 1. Average lesion size (total lesion size / number of lesions)
+if("lesion_size_mm" %in% names(train) && "number_of_lesions" %in% names(train)) {
+  train$avg_lesion_size <- safe_ratio(train$lesion_size_mm, train$number_of_lesions, 0)
+  test$avg_lesion_size <- safe_ratio(test$lesion_size_mm, test$number_of_lesions, 0)
+  cat("Added: avg_lesion_size\n")
+}
+
+# 2. Sunburn rate (sunburns per year of life)
+if("sunburns_last_year" %in% names(train) && "age" %in% names(train)) {
+  train$sunburn_rate <- safe_ratio(train$sunburns_last_year, train$age, 0)
+  test$sunburn_rate <- safe_ratio(test$sunburns_last_year, test$age, 0)
+  cat("Added: sunburn_rate\n")
+}
+
+# 3. BMI-adjusted age (age relative to BMI - health indicator)
+if("age" %in% names(train) && "BMI" %in% names(train)) {
+  train$age_bmi_ratio <- safe_ratio(train$age, train$BMI, 0)
+  test$age_bmi_ratio <- safe_ratio(test$age, test$BMI, 0)
+  cat("Added: age_bmi_ratio\n")
+}
+
+# 4. UV exposure intensity (if there are multiple UV-related vars)
+if("avg_daily_uv" %in% names(train) && "sunscreen_freq" %in% names(train)) {
+  # Higher values = more unprotected UV exposure
+  train$unprotected_uv <- train$avg_daily_uv * (4 - train$sunscreen_freq)
+  test$unprotected_uv <- test$avg_daily_uv * (4 - test$sunscreen_freq)
+  cat("Added: unprotected_uv\n")
+}
+
+# 5. Lesion density (number of lesions per age - cumulative effect)
+if("number_of_lesions" %in% names(train) && "age" %in% names(train)) {
+  train$lesion_density <- safe_ratio(train$number_of_lesions, train$age, 0)
+  test$lesion_density <- safe_ratio(test$number_of_lesions, test$age, 0)
+  cat("Added: lesion_density\n")
+}
+
+cat("\nNew dimensions after adding ratio features:\n")
+cat("Training:", dim(train), "\n")
+cat("Test:", dim(test), "\n")
+```
+
+## Prepare Data for Modeling
+
+```{r prepare-data}
+# Extract target variable
+y_train <- as.factor(train$Cancer)
+X_train <- train[, !names(train) %in% c("Cancer", "X")]
+X_test <- test[, !names(test) %in% c("X")]
+
+cat("Training features:", ncol(X_train), "\n")
+cat("Training samples:", nrow(X_train), "\n")
+cat("Test samples:", nrow(X_test), "\n")
+cat("\nClass distribution:\n")
+print(table(y_train))
+cat("\nClass proportions:\n")
+print(prop.table(table(y_train)))
+```
+
+## Initial Model for Feature Importance
+
+```{r initial-model}
+# Train initial RF to get feature importance
+set.seed(42)
+rf_initial <- randomForest(
+  x = X_train,
+  y = y_train,
+  ntree = 500,
+  mtry = sqrt(ncol(X_train)),
+  importance = TRUE
+)
+
+cat("Initial Model OOB Error:", round(rf_initial$err.rate[nrow(rf_initial$err.rate), "OOB"], 4), "\n")
+
+# Extract feature importance
+imp <- importance(rf_initial)
+imp_df <- data.frame(
+  Variable = rownames(imp),
+  MeanDecreaseGini = imp[, "MeanDecreaseGini"]
+) %>%
+  arrange(desc(MeanDecreaseGini))
+
+# Plot top 30 features
+imp_df %>%
+  slice(1:30) %>%
+  ggplot(aes(x = reorder(Variable, MeanDecreaseGini), y = MeanDecreaseGini)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Top 30 Most Important Features",
+       x = "Feature",
+       y = "Mean Decrease Gini")
+```
+
+## Test Different Feature Set Sizes
+
+```{r feature-set-testing}
+# Test different numbers of top features
+feature_counts <- c(15, 20, 25, 30, 40)
+cv_folds <- 5
+
+cat("Testing feature set sizes with", cv_folds, "-fold CV...\n\n")
+
+feature_results <- data.frame()
+
+for(n_features in feature_counts) {
+  cat("Testing with top", n_features, "features...\n")
+
+  # Select top N features
+  top_features <- imp_df$Variable[1:n_features]
+  X_train_subset <- X_train[, top_features]
+
+  # Set up cross-validation
+  set.seed(42)
+  folds <- createFolds(y_train, k = cv_folds, list = TRUE)
+
+  cv_accuracies <- numeric(cv_folds)
+
+  for(i in 1:cv_folds) {
+    # Split data
+    train_idx <- unlist(folds[-i])
+    val_idx <- folds[[i]]
+
+    X_cv_train <- X_train_subset[train_idx, ]
+    y_cv_train <- y_train[train_idx]
+    X_cv_val <- X_train_subset[val_idx, ]
+    y_cv_val <- y_train[val_idx]
+
+    # Train model
+    rf_cv <- randomForest(
+      x = X_cv_train,
+      y = y_cv_train,
+      ntree = 500,
+      mtry = sqrt(ncol(X_cv_train))
+    )
+
+    # Predict and calculate accuracy
+    preds <- predict(rf_cv, X_cv_val)
+    cv_accuracies[i] <- mean(preds == y_cv_val)
+  }
+
+  mean_acc <- mean(cv_accuracies)
+  sd_acc <- sd(cv_accuracies)
+
+  cat("  CV Accuracy:", round(mean_acc, 4), "±", round(sd_acc, 4), "\n\n")
+
+  feature_results <- rbind(feature_results, data.frame(
+    n_features = n_features,
+    mean_accuracy = mean_acc,
+    sd_accuracy = sd_acc
+  ))
+}
+
+# Plot results
+ggplot(feature_results, aes(x = n_features, y = mean_accuracy)) +
+  geom_line(color = "blue", size = 1) +
+  geom_point(size = 3, color = "blue") +
+  geom_errorbar(aes(ymin = mean_accuracy - sd_accuracy,
+                    ymax = mean_accuracy + sd_accuracy),
+                width = 2) +
+  theme_minimal() +
+  labs(title = "CV Accuracy vs Number of Features",
+       x = "Number of Features",
+       y = "Mean CV Accuracy")
+
+cat("\n=== Feature Set Size Results ===\n")
+print(feature_results)
+
+# Select best number of features
+best_n_features <- feature_results$n_features[which.max(feature_results$mean_accuracy)]
+cat("\nBest number of features:", best_n_features, "\n")
+```
+
+## Hyperparameter Tuning with Best Feature Set
+
+```{r hyperparameter-tuning}
+# Use best number of features
+top_features <- imp_df$Variable[1:best_n_features]
+X_train_best <- X_train[, top_features]
+X_test_best <- X_test[, top_features]
+
+cat("Hyperparameter tuning with", best_n_features, "features...\n\n")
+
+# Define parameter grid (kept manageable for <2 hour runtime)
+param_grid <- expand.grid(
+  mtry = c(floor(sqrt(best_n_features)),
+           floor(sqrt(best_n_features) * 1.5),
+           floor(best_n_features / 3)),
+  nodesize = c(1, 5, 10),
+  ntree = c(500, 1000, 2000)
+)
+
+# Remove duplicates and invalid combinations
+param_grid <- unique(param_grid)
+param_grid <- param_grid[param_grid$mtry <= best_n_features, ]
+param_grid <- param_grid[param_grid$mtry > 0, ]
+
+cat("Testing", nrow(param_grid), "parameter combinations...\n")
+cat("Estimated runtime: ~", round(nrow(param_grid) * 2, 1), "minutes with 5-fold CV\n\n")
+
+# Store results
+tuning_results <- data.frame()
+
+# Set up CV folds (reuse same folds for fair comparison)
+set.seed(42)
+folds <- createFolds(y_train, k = cv_folds, list = TRUE)
+
+# Track progress
+start_time <- Sys.time()
+
+for(i in 1:nrow(param_grid)) {
+  params <- param_grid[i, ]
+
+  cat("Testing: mtry =", params$mtry,
+      "| nodesize =", params$nodesize,
+      "| ntree =", params$ntree, "\n")
+
+  cv_accuracies <- numeric(cv_folds)
+
+  for(fold in 1:cv_folds) {
+    # Split data
+    train_idx <- unlist(folds[-fold])
+    val_idx <- folds[[fold]]
+
+    X_cv_train <- X_train_best[train_idx, ]
+    y_cv_train <- y_train[train_idx]
+    X_cv_val <- X_train_best[val_idx, ]
+    y_cv_val <- y_train[val_idx]
+
+    # Train model with current parameters
+    rf_cv <- randomForest(
+      x = X_cv_train,
+      y = y_cv_train,
+      ntree = params$ntree,
+      mtry = params$mtry,
+      nodesize = params$nodesize
+    )
+
+    # Predict and calculate accuracy
+    preds <- predict(rf_cv, X_cv_val)
+    cv_accuracies[fold] <- mean(preds == y_cv_val)
+  }
+
+  mean_acc <- mean(cv_accuracies)
+  sd_acc <- sd(cv_accuracies)
+
+  cat("  CV Accuracy:", round(mean_acc, 4), "±", round(sd_acc, 4), "\n")
+
+  tuning_results <- rbind(tuning_results, data.frame(
+    mtry = params$mtry,
+    nodesize = params$nodesize,
+    ntree = params$ntree,
+    mean_accuracy = mean_acc,
+    sd_accuracy = sd_acc
+  ))
+
+  # Estimate time remaining
+  elapsed <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
+  avg_time_per_combo <- elapsed / i
+  remaining <- avg_time_per_combo * (nrow(param_grid) - i)
+  cat("  Estimated time remaining:", round(remaining, 1), "minutes\n\n")
+}
+
+# Sort by accuracy
+tuning_results <- tuning_results %>% arrange(desc(mean_accuracy))
+
+cat("\n=== Top 5 Parameter Combinations ===\n")
+print(head(tuning_results, 5))
+
+# Best parameters
+best_params <- tuning_results[1, ]
+cat("\n=== Best Parameters ===\n")
+cat("mtry:", best_params$mtry, "\n")
+cat("nodesize:", best_params$nodesize, "\n")
+cat("ntree:", best_params$ntree, "\n")
+cat("CV Accuracy:", round(best_params$mean_accuracy, 4), "±",
+    round(best_params$sd_accuracy, 4), "\n")
+```
+
+## Train Final Model with Best Parameters
+
+```{r final-model}
+cat("Training final model with best parameters...\n")
+
+set.seed(42)
+rf_final <- randomForest(
+  x = X_train_best,
+  y = y_train,
+  ntree = best_params$ntree,
+  mtry = best_params$mtry,
+  nodesize = best_params$nodesize,
+  importance = TRUE
+)
+
+cat("\n=== Final Model Summary ===\n")
+print(rf_final)
+
+cat("\nOOB Error Rate:", round(rf_final$err.rate[nrow(rf_final$err.rate), "OOB"], 4), "\n")
+cat("OOB Accuracy:", round(1 - rf_final$err.rate[nrow(rf_final$err.rate), "OOB"], 4), "\n")
+
+# Variable importance plot
+varImpPlot(rf_final, main = "Final Model - Variable Importance")
+```
+
+## Evaluate on Training Data
+
+```{r evaluate-final}
+# Make predictions on training set
+train_pred <- predict(rf_final, X_train_best)
+train_pred_proba <- predict(rf_final, X_train_best, type = "prob")
+
+# Confusion Matrix
+cm <- confusionMatrix(train_pred, y_train)
+print(cm)
+
+# ROC Curve
+roc_obj <- roc(y_train, train_pred_proba[, "Malignant"])
+auc_value <- auc(roc_obj)
+
+cat("\n=== ROC-AUC ===\n")
+cat("AUC:", round(as.numeric(auc_value), 4), "\n")
+
+plot(roc_obj, main = "ROC Curve - Final Model",
+     print.auc = TRUE, legacy.axes = TRUE)
+```
+
+## Generate Predictions on Test Set
+
+```{r predictions}
+# Make predictions
+test_pred <- predict(rf_final, X_test_best, type = "response")
+
+# Create submission dataframe
+submission_id <- test_raw$X
+submission <- data.frame(
+  ID = submission_id,
+  Cancer = test_pred
+)
+
+# Save predictions
+write.csv(submission, "rf_5.csv", row.names = FALSE)
+
+cat("Predictions saved to: rf_5.csv\n")
+cat("Number of predictions:", nrow(submission), "\n")
+cat("\nPrediction distribution:\n")
+print(table(test_pred))
+cat("\nPrediction proportions:\n")
+print(prop.table(table(test_pred)))
+```
+
+## Summary
+
+```{r summary}
+cat("\n========================================\n")
+cat("FINAL MODEL SUMMARY\n")
+cat("========================================\n\n")
+
+cat("Features used:", best_n_features, "\n")
+cat("Best mtry:", best_params$mtry, "\n")
+cat("Best nodesize:", best_params$nodesize, "\n")
+cat("Best ntree:", best_params$ntree, "\n\n")
+
+cat("Cross-Validation Accuracy:", round(best_params$mean_accuracy, 4),
+    "±", round(best_params$sd_accuracy, 4), "\n")
+cat("OOB Accuracy:", round(1 - rf_final$err.rate[nrow(rf_final$err.rate), "OOB"], 4), "\n")
+cat("Training Accuracy:", round(cm$overall["Accuracy"], 4), "\n")
+cat("AUC:", round(as.numeric(auc_value), 4), "\n\n")
+
+cat("Output file: rf_5.csv\n")
+cat("========================================\n")
+```
