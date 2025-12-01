@@ -145,10 +145,19 @@ imp_df %>%
 
 ```{r feature-set-testing}
 # Test different numbers of top features
-feature_counts <- c(15, 20, 25, 30, 40)
+# First, determine how many features we actually have
+max_features <- ncol(X_train)
+cat("Total features available:", max_features, "\n\n")
+
+# Only test feature counts that don't exceed available features
+candidate_counts <- c(10, 15, 20, 25, 30, 40, 50)
+feature_counts <- candidate_counts[candidate_counts <= max_features]
+
+cat("Testing feature set sizes:", paste(feature_counts, collapse = ", "), "\n")
+
 cv_folds <- 5
 
-cat("Testing feature set sizes with", cv_folds, "-fold CV...\n\n")
+cat("Running", cv_folds, "-fold CV...\n\n")
 
 feature_results <- data.frame()
 
