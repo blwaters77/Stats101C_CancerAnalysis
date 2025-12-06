@@ -1,0 +1,855 @@
+---
+title: "Best Logistic Regression Model - Skin Cancer Prediction"
+author: "Samuel Kelly"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+set.seed(42)
+```
+
+# Introduction
+
+This notebook implements an optimized logistic regression pipeline for skin cancer prediction featuring:
+
+- **Fast imputation**: Median (numeric) and mode (categorical)
+- **Smart feature engineering**: Domain-driven interactions and transformations
+- **Multiple regularization**: LASSO, Ridge, Elastic Net with tuned hyperparameters
+- **Threshold optimization**: Find optimal classification threshold for accuracy
+- **Model ensemble**: Combine predictions from multiple models
+
+# Setup and Libraries
+
+```{r libraries}
+# Load required packages
+packages <- c("glmnet", "caret", "pROC", "dplyr", "ggplot2")
+
+for (pkg in packages) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+    library(pkg, character.only = TRUE)
+  }
+}
+
+set.seed(42)
+```
+
+# Data Loading
+
+```{r load-data}
+train_raw <- read.csv("SkinCancerTrain.csv", stringsAsFactors = FALSE)
+test_raw <- read.csv("SkinCancerTestNoY.csv", stringsAsFactors = FALSE)
+
+cat("Training set dimensions:", dim(train_raw), "\n")
+cat("Test set dimensions:", dim(test_raw), "\n")
+
+# Check class balance
+cat("\nTarget variable distribution:\n")
+print(table(train_raw$Cancer))
+cat("Proportion:\n")
+print(prop.table(table(train_raw$Cancer)))
+```
+
+# Data Preprocessing
+
+## Remove Irrelevant/Noisy Variables
+
+Based on domain knowledge, we remove variables that are unlikely to be predictive of skin cancer:
+
+```{r remove-noisy}
+# Variables to remove (noise, not medically relevant)
+vars_to_remove <- c(
+  # Clearly irrelevant lifestyle variables
+  "monthly_screen_time_minutes", "preferred_shoe_type", "uses_smartwatch",
+  "favorite_cuisine", "desk_height_cm", "zip_code_last_digit",
+  "commute_minutes", "music_genre", "phone_brand", "favorite_color", "pets",
+  
+  # Questionable relevance
+  "exercise_freq_per_week", "access_to_nude_beach", "distance_from_beach_km",
+  "near_high_power_cables", "sunscreen_brand", "sunscreen_type",
+  "participates_outdoor_sports", "vitamin_d_supplement",
+  
+  # Location variables (complex to use properly)
+  "residence_lon", "residence_lat"
+)
+
+train <- train_raw[, !names(train_raw) %in% vars_to_remove]
+test <- test_raw[, !names(test_raw) %in% vars_to_remove]
+
+cat("After removing noisy variables:\n")
+cat("  Training:", ncol(train), "columns\n")
+cat("  Test:", ncol(test), "columns\n")
+```
+
+## Imputation Functions (Median/Mode)
+
+```{r imputation-functions}
+# Calculate mode for categorical variables
+get_mode <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA)
+  uniqx <- unique(x)
+  uniqx[which.max(tabulate(match(x, uniqx)))]
+}
+
+# Fast imputation using median (numeric) and mode (categorical)
+impute_data <- function(df, reference_df = NULL) {
+  # If no reference provided, use the dataframe itself (for training)
+  if (is.null(reference_df)) reference_df <- df
+  
+  for (col in names(df)) {
+    if (col %in% c("X", "Cancer")) next
+    
+    if (any(is.na(df[[col]]))) {
+      if (is.numeric(df[[col]])) {
+        # Median imputation for numeric
+        med_val <- median(reference_df[[col]], na.rm = TRUE)
+        df[[col]][is.na(df[[col]])] <- med_val
+      } else {
+        # Mode imputation for categorical
+        mode_val <- get_mode(reference_df[[col]])
+        df[[col]][is.na(df[[col]])] <- mode_val
+      }
+    }
+  }
+  return(df)
+}
+```
+
+## Handle Special Cases
+
+```{r special-cases}
+# Convert "Unknown" in family_history to a separate level (informative missingness)
+train$family_history[train$family_history == "Unknown"] <- "Unknown"
+test$family_history[test$family_history == "Unknown"] <- "Unknown"
+
+# Store IDs
+train_ids <- train$X
+test_ids <- test$X
+
+# Store target
+train_target <- train$Cancer
+```
+
+## Apply Imputation
+
+```{r apply-imputation}
+# Impute training data
+train_imputed <- impute_data(train)
+
+# Impute test data using TRAINING statistics (prevent data leakage)
+test_imputed <- impute_data(test, reference_df = train)
+
+cat("Missing values after imputation:\n")
+cat("  Train:", sum(is.na(train_imputed)), "\n")
+cat("  Test:", sum(is.na(test_imputed)), "\n")
+```
+
+# Feature Engineering
+
+## Ordinal Encoding
+
+```{r ordinal-encoding}
+# Define ordinal mappings
+frequency_map <- c("Never" = 0, "Rarely" = 1, "Sometimes" = 2, "Often" = 3, "Always" = 4)
+protection_map <- c("Low" = 0, "Medium" = 1, "High" = 2)
+family_map <- c("None" = 0, "Unknown" = 1, "2nd-degree" = 2, "1st-degree" = 3)
+smoking_map <- c("Never" = 0, "Former" = 1, "Current" = 2)
+tanning_map <- c("Never" = 0, "Past" = 1, "Occasionally" = 2, "Often" = 3)
+skin_tone_map <- c("Very Fair" = 0, "Fair" = 1, "Medium" = 2, "Olive" = 3, "Brown" = 4, "Dark" = 5)
+photosensitivity_map <- c("Low" = 0, "Moderate" = 1, "High" = 2)
+
+# Apply ordinal encoding
+encode_ordinal <- function(df) {
+  if ("sunscreen_freq" %in% names(df)) {
+    df$sunscreen_freq_ord <- as.numeric(frequency_map[df$sunscreen_freq])
+    df$sunscreen_freq_ord[is.na(df$sunscreen_freq_ord)] <- 2  # Default to "Sometimes"
+  }
+  
+  if ("hat_use" %in% names(df)) {
+    df$hat_use_ord <- as.numeric(frequency_map[df$hat_use])
+    df$hat_use_ord[is.na(df$hat_use_ord)] <- 2
+  }
+  
+  if ("clothing_protection" %in% names(df)) {
+    df$clothing_protection_ord <- as.numeric(protection_map[df$clothing_protection])
+    df$clothing_protection_ord[is.na(df$clothing_protection_ord)] <- 1
+  }
+  
+  if ("family_history" %in% names(df)) {
+    df$family_history_ord <- as.numeric(family_map[df$family_history])
+    df$family_history_ord[is.na(df$family_history_ord)] <- 0
+  }
+  
+  if ("smoking_status" %in% names(df)) {
+    df$smoking_status_ord <- as.numeric(smoking_map[df$smoking_status])
+    df$smoking_status_ord[is.na(df$smoking_status_ord)] <- 0
+  }
+  
+  if ("tanning_bed_use" %in% names(df)) {
+    df$tanning_bed_ord <- as.numeric(tanning_map[df$tanning_bed_use])
+    df$tanning_bed_ord[is.na(df$tanning_bed_ord)] <- 0
+  }
+  
+  if ("skin_tone" %in% names(df)) {
+    df$skin_tone_ord <- as.numeric(skin_tone_map[df$skin_tone])
+    df$skin_tone_ord[is.na(df$skin_tone_ord)] <- 2  # Default to Medium
+  }
+  
+  if ("skin_photosensitivity" %in% names(df)) {
+    df$photosensitivity_ord <- as.numeric(photosensitivity_map[df$skin_photosensitivity])
+    df$photosensitivity_ord[is.na(df$photosensitivity_ord)] <- 1
+  }
+  
+  return(df)
+}
+
+train_imputed <- encode_ordinal(train_imputed)
+test_imputed <- encode_ordinal(test_imputed)
+```
+
+## Create Domain-Driven Features
+
+```{r domain-features}
+create_features <- function(df) {
+  # ===== UV EXPOSURE RISK FEATURES =====
+  
+  # 1. Cumulative UV exposure (age * daily UV)
+  if (all(c("age", "avg_daily_uv") %in% names(df))) {
+    df$cumulative_uv <- df$age * df$avg_daily_uv
+  }
+  
+  # 2. Protection score (combined protective behaviors)
+  if (all(c("sunscreen_freq_ord", "hat_use_ord", "clothing_protection_ord") %in% names(df))) {
+    df$protection_score <- (df$sunscreen_freq_ord + df$hat_use_ord + df$clothing_protection_ord) / 3
+  }
+  
+  # 3. Net UV risk (exposure minus protection)
+  if (all(c("avg_daily_uv", "protection_score") %in% names(df))) {
+    df$net_uv_risk <- df$avg_daily_uv * (4 - df$protection_score)  # Higher when low protection
+  }
+  
+  # 4. UV-Sunscreen interaction
+  if (all(c("avg_daily_uv", "sunscreen_freq_ord") %in% names(df))) {
+    df$uv_sunscreen_int <- df$avg_daily_uv * (4 - df$sunscreen_freq_ord)
+  }
+  
+  # ===== SKIN RISK FEATURES =====
+  
+  # 5. Skin vulnerability score (lighter skin + photosensitivity)
+  if (all(c("skin_tone_ord", "photosensitivity_ord") %in% names(df))) {
+    df$skin_vulnerability <- (5 - df$skin_tone_ord) + df$photosensitivity_ord
+  }
+  
+  # 6. Skin-UV interaction
+  if (all(c("skin_vulnerability", "avg_daily_uv") %in% names(df))) {
+    df$skin_uv_risk <- df$skin_vulnerability * df$avg_daily_uv
+  }
+  
+  # ===== LESION FEATURES =====
+  
+  # 7. Total lesion burden (size * count)
+  if (all(c("lesion_size_mm", "number_of_lesions") %in% names(df))) {
+    df$lesion_burden <- df$lesion_size_mm * df$number_of_lesions
+  }
+  
+  # 8. Large lesion indicator (>10mm is concerning)
+  if ("lesion_size_mm" %in% names(df)) {
+    df$large_lesion <- as.numeric(df$lesion_size_mm > 10)
+  }
+  
+  # 9. Multiple lesions indicator
+  if ("number_of_lesions" %in% names(df)) {
+    df$multiple_lesions <- as.numeric(df$number_of_lesions > 1)
+  }
+  
+  # ===== AGE-RELATED FEATURES =====
+  
+  # 10. Age squared (non-linear age effect)
+  if ("age" %in% names(df)) {
+    df$age_sq <- df$age^2
+  }
+  
+  # 11. Elderly indicator (>60)
+  if ("age" %in% names(df)) {
+    df$elderly <- as.numeric(df$age > 60)
+  }
+  
+  # 12. Age-sunburn interaction
+  if (all(c("age", "sunburns_last_year") %in% names(df))) {
+    df$age_sunburn_int <- df$age * df$sunburns_last_year
+  }
+  
+  # ===== HISTORY/RISK FEATURES =====
+  
+  # 13. High family risk (1st degree relative)
+  if ("family_history_ord" %in% names(df)) {
+    df$high_family_risk <- as.numeric(df$family_history_ord == 3)
+  }
+  
+  # 14. Any family history
+  if ("family_history_ord" %in% names(df)) {
+    df$any_family_history <- as.numeric(df$family_history_ord >= 2)
+  }
+  
+  # 15. Immunosuppressed (convert Yes/No to 1/0)
+  if ("immunosuppressed" %in% names(df)) {
+    df$immunosuppressed_bin <- as.numeric(df$immunosuppressed == "Yes")
+  }
+  
+  # 16. Outdoor job indicator
+  if ("outdoor_job" %in% names(df)) {
+    df$outdoor_job_bin <- as.numeric(df$outdoor_job == 1)
+  }
+  
+  # ===== BEHAVIORAL RISK FEATURES =====
+  
+  # 17. Tanning bed user (any use)
+  if ("tanning_bed_ord" %in% names(df)) {
+    df$tanning_bed_user <- as.numeric(df$tanning_bed_ord > 0)
+  }
+  
+  # 18. Current smoker
+  if ("smoking_status_ord" %in% names(df)) {
+    df$current_smoker <- as.numeric(df$smoking_status_ord == 2)
+  }
+  
+  # 19. BMI categories
+  if ("BMI" %in% names(df)) {
+    df$bmi_overweight <- as.numeric(df$BMI >= 25)
+    df$bmi_obese <- as.numeric(df$BMI >= 30)
+  }
+  
+  # ===== COMPOSITE RISK SCORES =====
+  
+  # 20. Overall risk score
+  risk_components <- c()
+  if ("skin_vulnerability" %in% names(df)) risk_components <- c(risk_components, "skin_vulnerability")
+  if ("family_history_ord" %in% names(df)) risk_components <- c(risk_components, "family_history_ord")
+  if ("tanning_bed_ord" %in% names(df)) risk_components <- c(risk_components, "tanning_bed_ord")
+  if ("lesion_size_mm" %in% names(df)) risk_components <- c(risk_components, "lesion_size_mm")
+  
+  if (length(risk_components) >= 2) {
+    # Normalize each component and sum
+    df$composite_risk <- 0
+    for (comp in risk_components) {
+      comp_scaled <- scale(df[[comp]])[,1]
+      comp_scaled[is.na(comp_scaled)] <- 0
+      df$composite_risk <- df$composite_risk + comp_scaled
+    }
+  }
+  
+  # 21. SPF effectiveness (higher SPF = more protection)
+  if ("sunscreen_spf" %in% names(df)) {
+    df$high_spf <- as.numeric(df$sunscreen_spf >= 30)
+    df$spf_log <- log1p(df$sunscreen_spf)
+  }
+  
+  # 22. Years of UV exposure at current location
+  if (all(c("years_lived_at_address", "avg_daily_uv") %in% names(df))) {
+    df$years_uv_exposure <- df$years_lived_at_address * df$avg_daily_uv
+  }
+  
+  return(df)
+}
+
+train_featured <- create_features(train_imputed)
+test_featured <- create_features(test_imputed)
+
+cat("Features after engineering:\n")
+cat("  Train:", ncol(train_featured), "\n")
+cat("  Test:", ncol(test_featured), "\n")
+```
+
+## One-Hot Encoding for Remaining Categoricals
+
+```{r one-hot-encoding}
+# Identify remaining categorical variables
+get_categorical_vars <- function(df) {
+  cats <- sapply(df, function(x) is.character(x) | is.factor(x))
+  names(df)[cats & !names(df) %in% c("Cancer", "X")]
+}
+
+cat_vars_train <- get_categorical_vars(train_featured)
+cat("Categorical variables to encode:", cat_vars_train, "\n")
+
+# Create dummy variables
+create_dummies <- function(df_train, df_test, cat_vars) {
+  for (var in cat_vars) {
+    if (!var %in% names(df_train)) next
+    
+    # Get all unique levels from both datasets
+    all_levels <- unique(c(df_train[[var]], df_test[[var]]))
+    all_levels <- all_levels[!is.na(all_levels)]
+    
+    # Create dummy for each level (except first - reference)
+    if (length(all_levels) > 1) {
+      for (i in 2:length(all_levels)) {
+        level <- all_levels[i]
+        col_name <- paste0(var, "_", gsub("[^A-Za-z0-9]", "", level))
+        df_train[[col_name]] <- as.numeric(df_train[[var]] == level)
+        df_test[[col_name]] <- as.numeric(df_test[[var]] == level)
+      }
+    }
+    
+    # Remove original categorical column
+    df_train[[var]] <- NULL
+    df_test[[var]] <- NULL
+  }
+  
+  return(list(train = df_train, test = df_test))
+}
+
+dummy_result <- create_dummies(train_featured, test_featured, cat_vars_train)
+train_final <- dummy_result$train
+test_final <- dummy_result$test
+```
+
+## Prepare Model Matrices
+
+```{r prepare-matrices}
+# Create binary target
+train_final$Cancer_binary <- as.numeric(train_final$Cancer == "Malignant")
+
+# Remove non-predictor columns
+exclude_cols <- c("X", "Cancer", "Cancer_binary")
+
+# Get common columns between train and test
+train_pred_cols <- setdiff(names(train_final), exclude_cols)
+test_pred_cols <- setdiff(names(test_final), c("X"))
+common_cols <- intersect(train_pred_cols, test_pred_cols)
+
+# Ensure both have same columns
+X_train <- as.matrix(train_final[, common_cols])
+y_train <- train_final$Cancer_binary
+X_test <- as.matrix(test_final[, common_cols])
+
+# Handle any remaining NAs or Infs
+X_train[is.na(X_train)] <- 0
+X_test[is.na(X_test)] <- 0
+X_train[!is.finite(X_train)] <- 0
+X_test[!is.finite(X_test)] <- 0
+
+cat("\nFinal model matrices:\n")
+cat("  X_train:", dim(X_train), "\n")
+cat("  X_test:", dim(X_test), "\n")
+cat("  Features:", ncol(X_train), "\n")
+```
+
+# Model Training
+
+## Model 1: LASSO (L1 Regularization)
+
+```{r lasso-model}
+cat("========================================\n")
+cat("Training LASSO Model\n")
+cat("========================================\n")
+
+# Cross-validation for optimal lambda
+cv_lasso <- cv.glmnet(X_train, y_train, family = "binomial", 
+                       alpha = 1, nfolds = 10, type.measure = "auc")
+
+cat("Optimal lambda (min):", cv_lasso$lambda.min, "\n")
+cat("Optimal lambda (1se):", cv_lasso$lambda.1se, "\n")
+cat("Max CV AUC:", max(cv_lasso$cvm), "\n")
+
+# Fit final model
+model_lasso <- glmnet(X_train, y_train, family = "binomial",
+                       alpha = 1, lambda = cv_lasso$lambda.min)
+
+# Count non-zero coefficients
+n_features_lasso <- sum(coef(model_lasso) != 0) - 1
+cat("Features selected:", n_features_lasso, "\n")
+
+# Training predictions
+train_prob_lasso <- as.vector(predict(model_lasso, newx = X_train, type = "response"))
+train_auc_lasso <- auc(roc(y_train, train_prob_lasso, quiet = TRUE))
+cat("Training AUC:", round(train_auc_lasso, 4), "\n")
+
+plot(cv_lasso, main = "LASSO Cross-Validation")
+```
+
+## Model 2: Ridge (L2 Regularization)
+
+```{r ridge-model}
+cat("\n========================================\n")
+cat("Training Ridge Model\n")
+cat("========================================\n")
+
+cv_ridge <- cv.glmnet(X_train, y_train, family = "binomial",
+                       alpha = 0, nfolds = 10, type.measure = "auc")
+
+cat("Optimal lambda (min):", cv_ridge$lambda.min, "\n")
+cat("Max CV AUC:", max(cv_ridge$cvm), "\n")
+
+model_ridge <- glmnet(X_train, y_train, family = "binomial",
+                       alpha = 0, lambda = cv_ridge$lambda.min)
+
+train_prob_ridge <- as.vector(predict(model_ridge, newx = X_train, type = "response"))
+train_auc_ridge <- auc(roc(y_train, train_prob_ridge, quiet = TRUE))
+cat("Training AUC:", round(train_auc_ridge, 4), "\n")
+
+plot(cv_ridge, main = "Ridge Cross-Validation")
+```
+
+## Model 3: Elastic Net (L1 + L2)
+
+```{r elastic-net}
+cat("\n========================================\n")
+cat("Training Elastic Net (Grid Search)\n")
+cat("========================================\n")
+
+# Search over alpha values
+alpha_grid <- seq(0.1, 0.9, by = 0.1)
+best_auc <- 0
+best_alpha <- 0.5
+
+for (alpha in alpha_grid) {
+  cv_temp <- cv.glmnet(X_train, y_train, family = "binomial",
+                        alpha = alpha, nfolds = 10, type.measure = "auc")
+  if (max(cv_temp$cvm) > best_auc) {
+    best_auc <- max(cv_temp$cvm)
+    best_alpha <- alpha
+  }
+}
+
+cat("Best alpha:", best_alpha, "\n")
+cat("Best CV AUC:", best_auc, "\n")
+
+# Fit with best alpha
+cv_elastic <- cv.glmnet(X_train, y_train, family = "binomial",
+                         alpha = best_alpha, nfolds = 10, type.measure = "auc")
+
+model_elastic <- glmnet(X_train, y_train, family = "binomial",
+                         alpha = best_alpha, lambda = cv_elastic$lambda.min)
+
+n_features_elastic <- sum(coef(model_elastic) != 0) - 1
+cat("Features selected:", n_features_elastic, "\n")
+
+train_prob_elastic <- as.vector(predict(model_elastic, newx = X_train, type = "response"))
+train_auc_elastic <- auc(roc(y_train, train_prob_elastic, quiet = TRUE))
+cat("Training AUC:", round(train_auc_elastic, 4), "\n")
+```
+
+## Model 4: LASSO with 1SE Lambda (More Regularization)
+
+```{r lasso-1se}
+cat("\n========================================\n")
+cat("Training LASSO (1SE - More Regularized)\n")
+cat("========================================\n")
+
+model_lasso_1se <- glmnet(X_train, y_train, family = "binomial",
+                           alpha = 1, lambda = cv_lasso$lambda.1se)
+
+n_features_1se <- sum(coef(model_lasso_1se) != 0) - 1
+cat("Features selected:", n_features_1se, "\n")
+
+train_prob_lasso_1se <- as.vector(predict(model_lasso_1se, newx = X_train, type = "response"))
+train_auc_lasso_1se <- auc(roc(y_train, train_prob_lasso_1se, quiet = TRUE))
+cat("Training AUC:", round(train_auc_lasso_1se, 4), "\n")
+```
+
+# Model Comparison with Cross-Validation
+
+```{r cv-comparison}
+cat("\n========================================\n")
+cat("10-Fold Cross-Validation Comparison\n")
+cat("========================================\n")
+
+# Perform manual K-fold CV for fair comparison
+k <- 10
+folds <- sample(rep(1:k, length.out = nrow(X_train)))
+
+cv_results <- data.frame(
+  fold = 1:k,
+  lasso = numeric(k),
+  ridge = numeric(k),
+  elastic = numeric(k),
+  lasso_1se = numeric(k)
+)
+
+for (i in 1:k) {
+  train_idx <- folds != i
+  val_idx <- folds == i
+  
+  X_tr <- X_train[train_idx, ]
+  y_tr <- y_train[train_idx]
+  X_val <- X_train[val_idx, ]
+  y_val <- y_train[val_idx]
+  
+  # LASSO
+  m1 <- glmnet(X_tr, y_tr, family = "binomial", alpha = 1, lambda = cv_lasso$lambda.min)
+  p1 <- as.vector(predict(m1, newx = X_val, type = "response"))
+  cv_results$lasso[i] <- auc(roc(y_val, p1, quiet = TRUE))
+  
+  # Ridge
+  m2 <- glmnet(X_tr, y_tr, family = "binomial", alpha = 0, lambda = cv_ridge$lambda.min)
+  p2 <- as.vector(predict(m2, newx = X_val, type = "response"))
+  cv_results$ridge[i] <- auc(roc(y_val, p2, quiet = TRUE))
+  
+  # Elastic Net
+  m3 <- glmnet(X_tr, y_tr, family = "binomial", alpha = best_alpha, lambda = cv_elastic$lambda.min)
+  p3 <- as.vector(predict(m3, newx = X_val, type = "response"))
+  cv_results$elastic[i] <- auc(roc(y_val, p3, quiet = TRUE))
+  
+  # LASSO 1SE
+  m4 <- glmnet(X_tr, y_tr, family = "binomial", alpha = 1, lambda = cv_lasso$lambda.1se)
+  p4 <- as.vector(predict(m4, newx = X_val, type = "response"))
+  cv_results$lasso_1se[i] <- auc(roc(y_val, p4, quiet = TRUE))
+}
+
+cv_summary <- data.frame(
+  Model = c("LASSO", "Ridge", "Elastic Net", "LASSO (1SE)"),
+  Mean_AUC = c(mean(cv_results$lasso), mean(cv_results$ridge), 
+               mean(cv_results$elastic), mean(cv_results$lasso_1se)),
+  SD_AUC = c(sd(cv_results$lasso), sd(cv_results$ridge),
+             sd(cv_results$elastic), sd(cv_results$lasso_1se))
+)
+
+cat("\nCross-Validation Results:\n")
+print(cv_summary)
+
+# Plot
+cv_long <- tidyr::pivot_longer(cv_results, cols = -fold, names_to = "Model", values_to = "AUC")
+ggplot(cv_long, aes(x = Model, y = AUC, fill = Model)) +
+  geom_boxplot() +
+  labs(title = "10-Fold CV AUC Comparison", y = "AUC") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Threshold Optimization
+
+```{r threshold-optimization}
+cat("\n========================================\n")
+cat("Threshold Optimization\n")
+cat("========================================\n")
+
+# Select best model based on CV AUC
+best_model_idx <- which.max(cv_summary$Mean_AUC)
+best_model_name <- cv_summary$Model[best_model_idx]
+cat("Best model:", best_model_name, "\n")
+
+# Get predictions from best model
+if (best_model_name == "LASSO") {
+  final_model <- model_lasso
+  train_probs <- train_prob_lasso
+} else if (best_model_name == "Ridge") {
+  final_model <- model_ridge
+  train_probs <- train_prob_ridge
+} else if (best_model_name == "Elastic Net") {
+  final_model <- model_elastic
+  train_probs <- train_prob_elastic
+} else {
+  final_model <- model_lasso_1se
+  train_probs <- train_prob_lasso_1se
+}
+
+# Find optimal threshold for accuracy
+thresholds <- seq(0.3, 0.7, by = 0.01)
+accuracies <- sapply(thresholds, function(t) {
+  preds <- ifelse(train_probs > t, 1, 0)
+  mean(preds == y_train)
+})
+
+optimal_threshold <- thresholds[which.max(accuracies)]
+cat("Optimal threshold:", optimal_threshold, "\n")
+cat("Training accuracy at optimal threshold:", max(accuracies), "\n")
+
+# Plot threshold vs accuracy
+plot(thresholds, accuracies, type = "l", lwd = 2,
+     main = "Threshold vs Training Accuracy",
+     xlab = "Classification Threshold", ylab = "Accuracy")
+abline(v = optimal_threshold, col = "red", lty = 2)
+
+# Also check F1 score at different thresholds
+f1_scores <- sapply(thresholds, function(t) {
+  preds <- ifelse(train_probs > t, 1, 0)
+  precision <- sum(preds == 1 & y_train == 1) / max(sum(preds == 1), 1)
+  recall <- sum(preds == 1 & y_train == 1) / max(sum(y_train == 1), 1)
+  if (precision + recall == 0) return(0)
+  2 * precision * recall / (precision + recall)
+})
+
+optimal_f1_threshold <- thresholds[which.max(f1_scores)]
+cat("Optimal F1 threshold:", optimal_f1_threshold, "\n")
+cat("Max F1 score:", max(f1_scores), "\n")
+```
+
+# Ensemble Predictions
+
+```{r ensemble}
+cat("\n========================================\n")
+cat("Ensemble Model\n")
+cat("========================================\n")
+
+# Get test predictions from all models
+test_prob_lasso <- as.vector(predict(model_lasso, newx = X_test, type = "response"))
+test_prob_ridge <- as.vector(predict(model_ridge, newx = X_test, type = "response"))
+test_prob_elastic <- as.vector(predict(model_elastic, newx = X_test, type = "response"))
+test_prob_lasso_1se <- as.vector(predict(model_lasso_1se, newx = X_test, type = "response"))
+
+# Simple average ensemble
+ensemble_probs <- (test_prob_lasso + test_prob_ridge + test_prob_elastic + test_prob_lasso_1se) / 4
+
+# Weighted ensemble (by CV AUC)
+weights <- cv_summary$Mean_AUC / sum(cv_summary$Mean_AUC)
+weighted_ensemble_probs <- (test_prob_lasso * weights[1] + 
+                            test_prob_ridge * weights[2] + 
+                            test_prob_elastic * weights[3] + 
+                            test_prob_lasso_1se * weights[4])
+
+cat("Ensemble weights (by CV AUC):\n")
+print(data.frame(Model = cv_summary$Model, Weight = round(weights, 3)))
+```
+
+# Feature Importance
+
+```{r feature-importance}
+cat("\n========================================\n")
+cat("Feature Importance (LASSO Coefficients)\n")
+cat("========================================\n")
+
+lasso_coefs <- as.matrix(coef(model_lasso))
+coef_df <- data.frame(
+  Feature = rownames(lasso_coefs),
+  Coefficient = as.vector(lasso_coefs)
+) %>%
+  filter(Feature != "(Intercept)", Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient)))
+
+cat("Top 25 most important features:\n")
+print(head(coef_df, 25))
+
+# Plot top 20
+if (nrow(coef_df) >= 20) {
+  top20 <- head(coef_df, 20)
+  ggplot(top20, aes(x = reorder(Feature, abs(Coefficient)), y = Coefficient, 
+                     fill = Coefficient > 0)) +
+    geom_bar(stat = "identity") +
+    coord_flip() +
+    scale_fill_manual(values = c("steelblue", "coral"), labels = c("Protective", "Risk")) +
+    labs(title = "Top 20 Features by Coefficient Magnitude",
+         x = "Feature", y = "Coefficient", fill = "Effect") +
+    theme_minimal()
+}
+```
+
+# Generate Predictions
+
+```{r generate-predictions}
+cat("\n========================================\n")
+cat("Generating Final Predictions\n")
+cat("========================================\n")
+
+# Use best single model predictions
+test_probs_final <- if (best_model_name == "LASSO") test_prob_lasso else
+                    if (best_model_name == "Ridge") test_prob_ridge else
+                    if (best_model_name == "Elastic Net") test_prob_elastic else
+                    test_prob_lasso_1se
+
+# Generate predictions at optimal threshold
+test_preds_single <- ifelse(test_probs_final > optimal_threshold, "Malignant", "Benign")
+
+# Generate ensemble predictions at 0.5 threshold
+test_preds_ensemble <- ifelse(weighted_ensemble_probs > 0.5, "Malignant", "Benign")
+
+# Generate ensemble predictions at optimal threshold
+test_preds_ensemble_opt <- ifelse(weighted_ensemble_probs > optimal_threshold, "Malignant", "Benign")
+
+cat("\nPrediction distributions:\n")
+cat("\n1. Best Single Model (threshold =", optimal_threshold, "):\n")
+print(table(test_preds_single))
+
+cat("\n2. Weighted Ensemble (threshold = 0.5):\n")
+print(table(test_preds_ensemble))
+
+cat("\n3. Weighted Ensemble (threshold =", optimal_threshold, "):\n")
+print(table(test_preds_ensemble_opt))
+```
+
+# Save Submissions
+
+```{r save-submissions}
+# Submission 1: Best single model with optimal threshold
+submission_single <- data.frame(
+  X = test_ids,
+  Cancer = test_preds_single
+)
+
+# Submission 2: Weighted ensemble with default threshold
+submission_ensemble <- data.frame(
+  X = test_ids,
+  Cancer = test_preds_ensemble
+)
+
+# Submission 3: Weighted ensemble with optimal threshold
+submission_ensemble_opt <- data.frame(
+  X = test_ids,
+  Cancer = test_preds_ensemble_opt
+)
+
+# Save all submissions
+write.csv(submission_single, "logistic_best_single.csv", row.names = FALSE)
+write.csv(submission_ensemble, "logistic_best_ensemble.csv", row.names = FALSE)
+write.csv(submission_ensemble_opt, "logistic_best_ensemble_opt.csv", row.names = FALSE)
+
+cat("\n========================================\n")
+cat("SUBMISSIONS SAVED\n")
+cat("========================================\n")
+cat("1. logistic_best_single.csv - Best single model\n")
+cat("2. logistic_best_ensemble.csv - Weighted ensemble (threshold=0.5)\n")
+cat("3. logistic_best_ensemble_opt.csv - Weighted ensemble (optimized threshold)\n")
+```
+
+# Final Summary
+
+```{r final-summary}
+cat("\n")
+cat("╔══════════════════════════════════════════════════════════════╗\n")
+cat("║                    FINAL MODEL SUMMARY                       ║\n")
+cat("╠══════════════════════════════════════════════════════════════╣\n")
+cat("║ Best Single Model:", sprintf("%-42s", best_model_name), "║\n")
+cat("║ CV AUC:", sprintf("%-53s", paste0(round(max(cv_summary$Mean_AUC), 4), " ± ", 
+                                          round(cv_summary$SD_AUC[best_model_idx], 4))), "║\n")
+cat("║ Optimal Threshold:", sprintf("%-42s", optimal_threshold), "║\n")
+cat("║ Training Accuracy:", sprintf("%-42s", round(max(accuracies), 4)), "║\n")
+cat("║ Features Used:", sprintf("%-46s", ncol(X_train)), "║\n")
+cat("╠══════════════════════════════════════════════════════════════╣\n")
+cat("║ Ensemble includes: LASSO, Ridge, Elastic Net, LASSO(1SE)    ║\n")
+cat("╚══════════════════════════════════════════════════════════════╝\n")
+```
+
+# ROC Curves
+
+```{r roc-curves}
+# Plot ROC curves for all models on training data
+roc_lasso <- roc(y_train, train_prob_lasso, quiet = TRUE)
+roc_ridge <- roc(y_train, train_prob_ridge, quiet = TRUE)
+roc_elastic <- roc(y_train, train_prob_elastic, quiet = TRUE)
+roc_lasso_1se <- roc(y_train, train_prob_lasso_1se, quiet = TRUE)
+
+plot(roc_lasso, col = "red", main = "ROC Curves - Training Data")
+plot(roc_ridge, col = "blue", add = TRUE)
+plot(roc_elastic, col = "green", add = TRUE)
+plot(roc_lasso_1se, col = "purple", add = TRUE)
+legend("bottomright", 
+       legend = c(paste0("LASSO (AUC=", round(auc(roc_lasso), 3), ")"),
+                  paste0("Ridge (AUC=", round(auc(roc_ridge), 3), ")"),
+                  paste0("Elastic Net (AUC=", round(auc(roc_elastic), 3), ")"),
+                  paste0("LASSO 1SE (AUC=", round(auc(roc_lasso_1se), 3), ")")),
+       col = c("red", "blue", "green", "purple"), lwd = 2)
+```
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```
+
