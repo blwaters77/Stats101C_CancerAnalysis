@@ -1,0 +1,766 @@
+---
+title: "Logistic Regression Model Comparison with Cross-Validation"
+author: "Samuel Kelly"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, cache = TRUE)
+```
+
+# Introduction
+
+This document compares multiple logistic regression modeling approaches for skin cancer prediction:
+
+- **Forward Stepwise Selection with BIC**: Starts with intercept and adds variables one at a time
+- **LASSO Regularization**: Uses L1 penalty to perform automatic variable selection
+- **Elastic Net**: Combines L1 and L2 penalties, handles correlated features well
+- **Adaptive LASSO**: Two-stage weighted LASSO with better selection properties
+- **Univariate Filtering + Forward BIC**: Fast alternative using univariate p-values to pre-filter features
+
+All models are evaluated using **5-fold cross-validation** to estimate average CV accuracy.
+
+# Setup and Data Loading
+
+```{r libraries}
+# Install and load required packages
+required_packages <- c("glmnet", "MASS", "caret", "missForest", "splines", 
+                       "pROC", "ggplot2", "dplyr")
+
+for (pkg in required_packages) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+    library(pkg, character.only = TRUE)
+  }
+}
+```
+
+```{r load-data}
+# Load raw data
+train_raw <- read.csv("SkinCancerTrain.csv")
+test_raw <- read.csv("SkinCancerTestNoY.csv")
+
+cat("Raw training dimensions:", dim(train_raw), "\n")
+cat("Raw test dimensions:", dim(test_raw), "\n")
+
+# Check class distribution
+cat("\nTarget variable distribution:\n")
+print(table(train_raw$Cancer))
+print(prop.table(table(train_raw$Cancer)))
+```
+
+# Data Preprocessing
+
+```{r data-cleaning}
+# Source the cleaning function
+source("clean_data_logistic.R")
+
+# Apply cleaning with missForest imputation
+cleaned_data <- clean_skin_cancer_logistic(
+  train = train_raw,
+  test = test_raw,
+  add_polynomials = TRUE,
+  add_interactions = TRUE,
+  add_splines = TRUE,
+  scale_features = TRUE
+)
+
+train <- cleaned_data$train
+test <- cleaned_data$test
+
+# Save to CSV
+write.csv(train, file = "train_imputed.csv", row.names = FALSE)
+write.csv(test, file = "test_imputed.csv", row.names = FALSE)
+cat("Cleaned data saved to CSV files\n")
+
+# Prepare data for modeling
+# Convert Cancer to binary (0 = Benign, 1 = Malignant)
+train$Cancer_binary <- as.numeric(train$Cancer == "Malignant")
+
+# Remove original Cancer and ID columns for modeling
+train_model <- train[, !(names(train) %in% c("Cancer", "X"))]
+test_model <- test[, !(names(test) %in% c("Cancer", "X"))]
+
+# Separate predictors and response
+X_train <- train_model[, names(train_model) != "Cancer_binary"]
+y_train <- train_model$Cancer_binary
+
+cat("\nFinal modeling data dimensions:\n")
+cat("Training samples:", nrow(X_train), "\n")
+cat("Number of features:", ncol(X_train), "\n")
+cat("Class distribution:\n")
+print(table(y_train))
+```
+
+
+
+# Cross-Validation Setup
+
+```{r cv-setup}
+# Set seed for reproducibility
+set.seed(123)
+
+# Create 5-fold cross-validation indices
+n_folds <- 5
+folds <- createFolds(y_train, k = n_folds, list = TRUE, returnTrain = FALSE)
+
+cat("5-fold CV setup complete\n")
+cat("Fold sizes:\n")
+for(i in 1:n_folds) {
+  cat("  Fold", i, ":", length(folds[[i]]), "samples\n")
+}
+```
+
+# Model 1: Forward Stepwise Selection with BIC
+
+```{r forward-bic}
+# Function to perform forward stepwise selection with BIC
+fit_forward_bic <- function(X, y) {
+  # Start with intercept-only model
+  null_model <- glm(y ~ 1, data = data.frame(y = y, X), family = binomial)
+  
+  # Full model with all predictors
+  full_formula <- as.formula(paste("y ~", paste(names(X), collapse = " + ")))
+  full_model <- glm(full_formula, data = data.frame(y = y, X), family = binomial)
+  
+  # Forward stepwise with BIC (k = log(n) for BIC)
+  forward_model <- stepAIC(null_model, 
+                           scope = list(lower = null_model, upper = full_model),
+                           direction = "forward",
+                           k = log(nrow(X)),  # BIC penalty
+                           trace = 0)
+  
+  return(forward_model)
+}
+
+# Fit forward BIC model on full training data
+cat("Fitting Forward Stepwise Selection with BIC...\n")
+forward_bic_model <- fit_forward_bic(X_train, y_train)
+
+cat("\nForward BIC Model Summary:\n")
+cat("Number of variables selected:", length(coef(forward_bic_model)) - 1, "\n")
+cat("BIC:", BIC(forward_bic_model), "\n")
+```
+
+```{r forward-bic-cv}
+# Cross-validation for Forward BIC
+cat("\nPerforming 5-fold CV for Forward BIC...\n")
+cat("(This may take a few minutes)\n")
+
+forward_bic_cv_errors <- numeric(n_folds)
+forward_bic_cv_predictions <- numeric(length(y_train))
+
+for(fold in 1:n_folds) {
+  # Split data
+  train_indices <- setdiff(1:length(y_train), folds[[fold]])
+  X_train_cv <- X_train[train_indices, ]
+  y_train_cv <- y_train[train_indices]
+  X_val_cv <- X_train[folds[[fold]], ]
+  y_val_cv <- y_train[folds[[fold]]]
+  
+  # Fit model
+  model_cv <- fit_forward_bic(X_train_cv, y_train_cv)
+  
+  # Get selected variables
+  selected_vars <- names(coef(model_cv))[-1]  # Exclude intercept
+  
+  if(length(selected_vars) > 0) {
+    # Make predictions
+    X_val_selected <- X_val_cv[, selected_vars, drop = FALSE]
+    val_data <- data.frame(X_val_selected)
+    names(val_data) <- selected_vars
+    
+    predictions <- predict(model_cv, newdata = val_data, type = "response")
+    predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+    
+    # Calculate error rate
+    error_rate <- mean(predicted_classes != y_val_cv)
+    forward_bic_cv_errors[fold] <- error_rate
+    
+    # Store predictions
+    forward_bic_cv_predictions[folds[[fold]]] <- predictions
+  } else {
+    # If no variables selected, use intercept-only
+    predictions <- rep(mean(y_train_cv), length(y_val_cv))
+    predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+    error_rate <- mean(predicted_classes != y_val_cv)
+    forward_bic_cv_errors[fold] <- error_rate
+    forward_bic_cv_predictions[folds[[fold]]] <- predictions
+  }
+  
+}
+
+forward_bic_mean_cv_accuracy <- 1 - mean(forward_bic_cv_errors)
+
+cat("\nForward BIC Average CV Accuracy:", round(forward_bic_mean_cv_accuracy, 4), "\n")
+```
+
+# Model 2: LASSO Regularization
+
+```{r lasso-fit}
+# Convert to matrix format for glmnet
+X_train_matrix <- as.matrix(X_train)
+
+# Fit LASSO with cross-validation to select optimal lambda
+cat("Fitting LASSO with cross-validation for lambda selection...\n")
+set.seed(123)
+lasso_cv <- cv.glmnet(X_train_matrix, y_train, 
+                     family = "binomial", 
+                     alpha = 1,  # LASSO (alpha = 1)
+                     nfolds = 5,
+                     type.measure = "class")
+
+# Get optimal lambda
+lambda_min <- lasso_cv$lambda.min
+lambda_1se <- lasso_cv$lambda.1se
+
+cat("\nLASSO CV Results:\n")
+cat("Lambda min (minimum CV error):", lambda_min, "\n")
+cat("Lambda 1SE (1 standard error rule):", lambda_1se, "\n")
+cat("CV Error at lambda.min:", min(lasso_cv$cvm), "\n")
+
+# Fit final LASSO model with lambda.min
+lasso_model <- glmnet(X_train_matrix, y_train, 
+                     family = "binomial", 
+                     alpha = 1,
+                     lambda = lambda_min)
+
+# Get number of non-zero coefficients
+n_vars_lasso <- sum(coef(lasso_model) != 0) - 1  # Exclude intercept
+cat("Number of variables selected:", n_vars_lasso, "\n")
+```
+
+```{r lasso-cv}
+# Cross-validation for LASSO
+cat("\nPerforming 5-fold CV for LASSO...\n")
+cat("(This may take a few minutes)\n")
+
+lasso_cv_errors <- numeric(n_folds)
+lasso_cv_predictions <- numeric(length(y_train))
+
+for(fold in 1:n_folds) {
+  # Split data
+  train_indices <- setdiff(1:length(y_train), folds[[fold]])
+  X_train_cv <- X_train_matrix[train_indices, ]
+  y_train_cv <- y_train[train_indices]
+  X_val_cv <- X_train_matrix[folds[[fold]], ]
+  y_val_cv <- y_train[folds[[fold]]]
+  
+  # Fit LASSO with CV to select lambda
+  lasso_cv_fold <- cv.glmnet(X_train_cv, y_train_cv,
+                             family = "binomial",
+                             alpha = 1,
+                             nfolds = 5,
+                             type.measure = "class")
+  
+  # Use lambda.min for prediction
+  lambda_fold <- lasso_cv_fold$lambda.min
+  
+  # Make predictions
+  predictions <- predict(lasso_cv_fold, newx = X_val_cv, s = "lambda.min", type = "response")
+  predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+  
+  # Calculate error rate
+  error_rate <- mean(predicted_classes != y_val_cv)
+  lasso_cv_errors[fold] <- error_rate
+  
+  # Store predictions
+  lasso_cv_predictions[folds[[fold]]] <- as.numeric(predictions)
+  
+}
+
+lasso_mean_cv_accuracy <- 1 - mean(lasso_cv_errors)
+
+cat("\nLASSO Average CV Accuracy:", round(lasso_mean_cv_accuracy, 4), "\n")
+```
+
+# Model 3: Elastic Net Regularization
+
+```{r elastic-net-fit}
+# Fit Elastic Net with cross-validation to select optimal lambda and alpha
+cat("Fitting Elastic Net with cross-validation for lambda and alpha selection...\n")
+set.seed(123)
+
+# Try different alpha values (0 = Ridge, 1 = LASSO, 0.5 = Elastic Net)
+alpha_values <- seq(0.1, 0.9, by = 0.2)
+best_alpha <- 0.5
+best_cvm <- Inf
+
+# Find best alpha using CV
+for(alpha in alpha_values) {
+  cv_temp <- cv.glmnet(X_train_matrix, y_train,
+                       family = "binomial",
+                       alpha = alpha,
+                       nfolds = 5,
+                       type.measure = "class")
+  if(min(cv_temp$cvm) < best_cvm) {
+    best_cvm <- min(cv_temp$cvm)
+    best_alpha <- alpha
+  }
+}
+
+cat("Best alpha:", best_alpha, "\n")
+
+# Fit final Elastic Net with best alpha
+elastic_net_cv <- cv.glmnet(X_train_matrix, y_train,
+                            family = "binomial",
+                            alpha = best_alpha,
+                            nfolds = 5,
+                            type.measure = "class")
+
+lambda_min_en <- elastic_net_cv$lambda.min
+
+cat("\nElastic Net CV Results:\n")
+cat("Best alpha:", best_alpha, "\n")
+cat("Lambda min:", lambda_min_en, "\n")
+cat("CV Error at lambda.min:", min(elastic_net_cv$cvm), "\n")
+
+# Fit final Elastic Net model
+elastic_net_model <- glmnet(X_train_matrix, y_train,
+                           family = "binomial",
+                           alpha = best_alpha,
+                           lambda = lambda_min_en)
+
+n_vars_en <- sum(coef(elastic_net_model) != 0) - 1
+cat("Number of variables selected:", n_vars_en, "\n")
+```
+
+```{r elastic-net-cv}
+# Cross-validation for Elastic Net
+cat("\nPerforming 5-fold CV for Elastic Net...\n")
+cat("(This may take a few minutes)\n")
+
+elastic_net_cv_errors <- numeric(n_folds)
+elastic_net_cv_predictions <- numeric(length(y_train))
+
+for(fold in 1:n_folds) {
+  # Split data
+  train_indices <- setdiff(1:length(y_train), folds[[fold]])
+  X_train_cv <- X_train_matrix[train_indices, ]
+  y_train_cv <- y_train[train_indices]
+  X_val_cv <- X_train_matrix[folds[[fold]], ]
+  y_val_cv <- y_train[folds[[fold]]]
+  
+  # Find best alpha for this fold
+  best_alpha_fold <- best_alpha
+  best_cvm_fold <- Inf
+  for(alpha in alpha_values) {
+    cv_temp <- cv.glmnet(X_train_cv, y_train_cv,
+                         family = "binomial",
+                         alpha = alpha,
+                         nfolds = 5,
+                         type.measure = "class")
+    if(min(cv_temp$cvm) < best_cvm_fold) {
+      best_cvm_fold <- min(cv_temp$cvm)
+      best_alpha_fold <- alpha
+    }
+  }
+  
+  # Fit Elastic Net with CV to select lambda
+  elastic_net_cv_fold <- cv.glmnet(X_train_cv, y_train_cv,
+                                   family = "binomial",
+                                   alpha = best_alpha_fold,
+                                   nfolds = 5,
+                                   type.measure = "class")
+  
+  # Use lambda.min for prediction
+  lambda_fold <- elastic_net_cv_fold$lambda.min
+  
+  # Make predictions
+  predictions <- predict(elastic_net_cv_fold, newx = X_val_cv, s = "lambda.min", type = "response")
+  predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+  
+  # Calculate error rate
+  error_rate <- mean(predicted_classes != y_val_cv)
+  elastic_net_cv_errors[fold] <- error_rate
+  
+  # Store predictions
+  elastic_net_cv_predictions[folds[[fold]]] <- as.numeric(predictions)
+  
+}
+
+elastic_net_mean_cv_accuracy <- 1 - mean(elastic_net_cv_errors)
+
+cat("\nElastic Net Average CV Accuracy:", round(elastic_net_mean_cv_accuracy, 4), "\n")
+```
+
+# Model 4: Adaptive LASSO
+
+```{r adaptive-lasso-fit}
+# Adaptive LASSO: Two-stage procedure
+cat("Fitting Adaptive LASSO...\n")
+set.seed(123)
+
+# Stage 1: Fit initial model (Ridge or LASSO) to get weights
+cat("Stage 1: Fitting initial Ridge model for weights...\n")
+ridge_cv <- cv.glmnet(X_train_matrix, y_train,
+                      family = "binomial",
+                      alpha = 0,
+                      nfolds = 5,
+                      type.measure = "class")
+
+ridge_model <- glmnet(X_train_matrix, y_train,
+                     family = "binomial",
+                     alpha = 0,
+                     lambda = ridge_cv$lambda.min)
+
+# Get coefficients for weights (exclude intercept)
+coef_ridge <- as.numeric(coef(ridge_model))[-1]
+weights <- 1 / (abs(coef_ridge) + 1e-5)  # Add small value to avoid division by zero
+
+# Stage 2: Fit weighted LASSO
+cat("Stage 2: Fitting weighted LASSO...\n")
+adaptive_lasso_cv <- cv.glmnet(X_train_matrix, y_train,
+                               family = "binomial",
+                               alpha = 1,
+                               penalty.factor = weights,
+                               nfolds = 5,
+                               type.measure = "class")
+
+lambda_min_adlasso <- adaptive_lasso_cv$lambda.min
+
+cat("\nAdaptive LASSO CV Results:\n")
+cat("Lambda min:", lambda_min_adlasso, "\n")
+cat("CV Error at lambda.min:", min(adaptive_lasso_cv$cvm), "\n")
+
+# Fit final Adaptive LASSO model
+adaptive_lasso_model <- glmnet(X_train_matrix, y_train,
+                               family = "binomial",
+                               alpha = 1,
+                               penalty.factor = weights,
+                               lambda = lambda_min_adlasso)
+
+n_vars_adlasso <- sum(coef(adaptive_lasso_model) != 0) - 1
+cat("Number of variables selected:", n_vars_adlasso, "\n")
+```
+
+```{r adaptive-lasso-cv}
+# Cross-validation for Adaptive LASSO
+cat("\nPerforming 5-fold CV for Adaptive LASSO...\n")
+cat("(This may take a few minutes)\n")
+
+adaptive_lasso_cv_errors <- numeric(n_folds)
+adaptive_lasso_cv_predictions <- numeric(length(y_train))
+
+for(fold in 1:n_folds) {
+  # Split data
+  train_indices <- setdiff(1:length(y_train), folds[[fold]])
+  X_train_cv <- X_train_matrix[train_indices, ]
+  y_train_cv <- y_train[train_indices]
+  X_val_cv <- X_train_matrix[folds[[fold]], ]
+  y_val_cv <- y_train[folds[[fold]]]
+  
+  # Stage 1: Get weights from Ridge
+  ridge_cv_fold <- cv.glmnet(X_train_cv, y_train_cv,
+                             family = "binomial",
+                             alpha = 0,
+                             nfolds = 5,
+                             type.measure = "class")
+  
+  ridge_model_fold <- glmnet(X_train_cv, y_train_cv,
+                            family = "binomial",
+                            alpha = 0,
+                            lambda = ridge_cv_fold$lambda.min)
+  
+  coef_ridge_fold <- as.numeric(coef(ridge_model_fold))[-1]
+  weights_fold <- 1 / (abs(coef_ridge_fold) + 1e-5)
+  
+  # Stage 2: Fit weighted LASSO
+  adaptive_lasso_cv_fold <- cv.glmnet(X_train_cv, y_train_cv,
+                                     family = "binomial",
+                                     alpha = 1,
+                                     penalty.factor = weights_fold,
+                                     nfolds = 5,
+                                     type.measure = "class")
+  
+  # Make predictions
+  predictions <- predict(adaptive_lasso_cv_fold, newx = X_val_cv, s = "lambda.min", type = "response")
+  predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+  
+  # Calculate error rate
+  error_rate <- mean(predicted_classes != y_val_cv)
+  adaptive_lasso_cv_errors[fold] <- error_rate
+  
+  # Store predictions
+  adaptive_lasso_cv_predictions[folds[[fold]]] <- as.numeric(predictions)
+  
+}
+
+adaptive_lasso_mean_cv_accuracy <- 1 - mean(adaptive_lasso_cv_errors)
+
+cat("\nAdaptive LASSO Average CV Accuracy:", round(adaptive_lasso_mean_cv_accuracy, 4), "\n")
+```
+
+# Model 5: Univariate Filtering + Forward BIC
+
+```{r univariate-filter-fit}
+# Univariate filtering: Select top features by p-value, then forward BIC
+cat("Fitting Univariate Filtering + Forward BIC...\n")
+
+# Function to compute univariate p-values
+compute_univariate_pvalues <- function(X, y) {
+  pvalues <- numeric(ncol(X))
+  names(pvalues) <- names(X)
+  
+  for(i in 1:ncol(X)) {
+    tryCatch({
+      model <- glm(y ~ X[[i]], family = binomial)
+      pvalues[i] <- summary(model)$coefficients[2, 4]  # p-value for coefficient
+    }, error = function(e) {
+      pvalues[i] <- 1  # If error, set p-value to 1 (not significant)
+    })
+  }
+  
+  return(pvalues)
+}
+
+# Compute univariate p-values on full training data
+cat("Computing univariate p-values...\n")
+univariate_pvalues <- compute_univariate_pvalues(X_train, y_train)
+
+# Select top N features (e.g., top 50 or features with p < 0.1)
+top_n <- min(50, sum(univariate_pvalues < 0.1, na.rm = TRUE))
+if(top_n < 10) top_n <- min(50, length(univariate_pvalues))  # At least 10 features
+
+top_features <- names(sort(univariate_pvalues)[1:top_n])
+cat("Selected", length(top_features), "features based on univariate p-values\n")
+
+# Fit forward BIC on filtered features
+X_train_filtered <- X_train[, top_features, drop = FALSE]
+
+# Function to perform forward stepwise selection with BIC on filtered features
+fit_forward_bic_filtered <- function(X, y) {
+  null_model <- glm(y ~ 1, data = data.frame(y = y, X), family = binomial)
+  full_formula <- as.formula(paste("y ~", paste(names(X), collapse = " + ")))
+  full_model <- glm(full_formula, data = data.frame(y = y, X), family = binomial)
+  
+  forward_model <- stepAIC(null_model,
+                          scope = list(lower = null_model, upper = full_model),
+                          direction = "forward",
+                          k = log(nrow(X)),
+                          trace = 0)
+  
+  return(forward_model)
+}
+
+univariate_forward_model <- fit_forward_bic_filtered(X_train_filtered, y_train)
+
+cat("\nUnivariate Filtering + Forward BIC Model Summary:\n")
+cat("Top features selected:", length(top_features), "\n")
+cat("Final variables selected:", length(coef(univariate_forward_model)) - 1, "\n")
+cat("BIC:", BIC(univariate_forward_model), "\n")
+```
+
+```{r univariate-filter-cv}
+# Cross-validation for Univariate Filtering + Forward BIC
+cat("\nPerforming 5-fold CV for Univariate Filtering + Forward BIC...\n")
+cat("(This may take a few minutes)\n")
+
+univariate_forward_cv_errors <- numeric(n_folds)
+univariate_forward_cv_predictions <- numeric(length(y_train))
+
+for(fold in 1:n_folds) {
+  # Split data
+  train_indices <- setdiff(1:length(y_train), folds[[fold]])
+  X_train_cv <- X_train[train_indices, ]
+  y_train_cv <- y_train[train_indices]
+  X_val_cv <- X_train[folds[[fold]], ]
+  y_val_cv <- y_train[folds[[fold]]]
+  
+  # Compute univariate p-values on training fold only
+  pvalues_cv <- compute_univariate_pvalues(X_train_cv, y_train_cv)
+  
+  # Select top features
+  top_n_cv <- min(50, sum(pvalues_cv < 0.1, na.rm = TRUE))
+  if(top_n_cv < 10) top_n_cv <- min(50, length(pvalues_cv))
+  
+  top_features_cv <- names(sort(pvalues_cv)[1:top_n_cv])
+  
+  # Filter features
+  X_train_filtered_cv <- X_train_cv[, top_features_cv, drop = FALSE]
+  X_val_filtered_cv <- X_val_cv[, top_features_cv, drop = FALSE]
+  
+  # Fit forward BIC
+  model_cv <- fit_forward_bic_filtered(X_train_filtered_cv, y_train_cv)
+  
+  # Get selected variables
+  selected_vars <- names(coef(model_cv))[-1]
+  
+  if(length(selected_vars) > 0) {
+    # Make predictions
+    val_data <- data.frame(X_val_filtered_cv[, selected_vars, drop = FALSE])
+    names(val_data) <- selected_vars
+    
+    predictions <- predict(model_cv, newdata = val_data, type = "response")
+    predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+    
+    error_rate <- mean(predicted_classes != y_val_cv)
+    univariate_forward_cv_errors[fold] <- error_rate
+    univariate_forward_cv_predictions[folds[[fold]]] <- predictions
+  } else {
+    predictions <- rep(mean(y_train_cv), length(y_val_cv))
+    predicted_classes <- ifelse(predictions > 0.5, 1, 0)
+    error_rate <- mean(predicted_classes != y_val_cv)
+    univariate_forward_cv_errors[fold] <- error_rate
+    univariate_forward_cv_predictions[folds[[fold]]] <- predictions
+  }
+  
+}
+
+univariate_forward_mean_cv_accuracy <- 1 - mean(univariate_forward_cv_errors)
+
+cat("\nUnivariate Filtering + Forward BIC Average CV Accuracy:", round(univariate_forward_mean_cv_accuracy, 4), "\n")
+```
+
+# Model Comparison
+
+```{r model-comparison}
+# Create comparison table with only average CV accuracy
+comparison_results <- data.frame(
+  Model = c("Forward BIC", "LASSO", "Elastic Net", 
+            "Adaptive LASSO", "Univariate + Forward BIC"),
+  Avg_CV_Accuracy = c(forward_bic_mean_cv_accuracy,
+                      lasso_mean_cv_accuracy,
+                      elastic_net_mean_cv_accuracy,
+                      adaptive_lasso_mean_cv_accuracy,
+                      univariate_forward_mean_cv_accuracy)
+)
+
+cat("\n========================================\n")
+cat("MODEL COMPARISON - AVERAGE CV ACCURACY\n")
+cat("========================================\n")
+print(round(comparison_results, 4))
+cat("========================================\n")
+
+# Find best model
+best_model_idx <- which.max(comparison_results$Avg_CV_Accuracy)
+best_model_name <- comparison_results$Model[best_model_idx]
+cat("\nBest Model (highest CV accuracy):", best_model_name, "\n")
+cat("Average CV Accuracy:", round(comparison_results$Avg_CV_Accuracy[best_model_idx], 4), "\n")
+```
+
+```{r cv-accuracy-plot, fig.width=12, fig.height=6}
+# Plot CV accuracy by fold
+cv_accuracy_df <- data.frame(
+  Fold = rep(1:n_folds, 5),
+  Accuracy = c(1 - forward_bic_cv_errors, 1 - lasso_cv_errors,
+               1 - elastic_net_cv_errors, 1 - adaptive_lasso_cv_errors, 
+               1 - univariate_forward_cv_errors),
+  Model = rep(c("Forward BIC", "LASSO", "Elastic Net", 
+                "Adaptive LASSO", "Univariate + Forward BIC"), each = n_folds)
+)
+
+library(ggplot2)
+p1 <- ggplot(cv_accuracy_df, aes(x = Fold, y = Accuracy, color = Model, group = Model)) +
+  geom_line(size = 1) +
+  geom_point(size = 3) +
+  labs(title = "5-Fold Cross-Validation Accuracy by Model",
+       x = "Fold",
+       y = "Accuracy",
+       color = "Model") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(p1)
+
+# Boxplot comparison
+p2 <- ggplot(cv_accuracy_df, aes(x = Model, y = Accuracy, fill = Model)) +
+  geom_boxplot(alpha = 0.7) +
+  geom_jitter(width = 0.2, alpha = 0.5) +
+  labs(title = "Distribution of CV Accuracy Across Folds",
+       x = "Model",
+       y = "Accuracy") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(p2)
+```
+
+# ROC Curves
+
+```{r roc-curves, fig.width=12, fig.height=8}
+library(pROC)
+
+# Calculate ROC curves
+roc_forward <- roc(y_train, forward_bic_cv_predictions, quiet = TRUE)
+roc_lasso <- roc(y_train, lasso_cv_predictions, quiet = TRUE)
+roc_elastic <- roc(y_train, elastic_net_cv_predictions, quiet = TRUE)
+roc_adlasso <- roc(y_train, adaptive_lasso_cv_predictions, quiet = TRUE)
+roc_univariate <- roc(y_train, univariate_forward_cv_predictions, quiet = TRUE)
+
+# Plot ROC curves
+plot(roc_forward, col = "blue", main = "ROC Curves Comparison", lwd = 2)
+lines(roc_lasso, col = "green", lwd = 2)
+lines(roc_elastic, col = "purple", lwd = 2)
+lines(roc_adlasso, col = "orange", lwd = 2)
+lines(roc_univariate, col = "brown", lwd = 2)
+legend("bottomright", 
+       legend = c(paste("Forward BIC (AUC =", round(auc(roc_forward), 3), ")"),
+                  paste("LASSO (AUC =", round(auc(roc_lasso), 3), ")"),
+                  paste("Elastic Net (AUC =", round(auc(roc_elastic), 3), ")"),
+                  paste("Adaptive LASSO (AUC =", round(auc(roc_adlasso), 3), ")"),
+                  paste("Univariate + Forward (AUC =", round(auc(roc_univariate), 3), ")")),
+       col = c("blue", "green", "purple", "orange", "brown"), lwd = 2)
+```
+
+# Selected Variables
+
+```{r selected-variables}
+cat("\n========================================\n")
+cat("VARIABLES SELECTED BY EACH MODEL\n")
+cat("========================================\n\n")
+
+cat("Forward BIC Selected Variables:\n")
+forward_vars <- names(coef(forward_bic_model))[-1]
+cat("Total:", length(forward_vars), "variables\n\n")
+
+cat("LASSO Selected Variables (non-zero coefficients):\n")
+lasso_coefs <- coef(lasso_model, s = lambda_min)
+lasso_vars <- rownames(lasso_coefs)[which(lasso_coefs != 0)][-1]
+cat("Total:", length(lasso_vars), "variables\n\n")
+
+cat("Elastic Net Selected Variables (non-zero coefficients):\n")
+en_coefs <- coef(elastic_net_model)
+en_vars <- rownames(en_coefs)[which(en_coefs != 0)][-1]
+cat("Total:", length(en_vars), "variables\n\n")
+
+cat("Adaptive LASSO Selected Variables (non-zero coefficients):\n")
+adlasso_coefs <- coef(adaptive_lasso_model)
+adlasso_vars <- rownames(adlasso_coefs)[which(adlasso_coefs != 0)][-1]
+cat("Total:", length(adlasso_vars), "variables\n\n")
+
+cat("Univariate + Forward BIC Selected Variables:\n")
+univariate_vars <- names(coef(univariate_forward_model))[-1]
+cat("Total:", length(univariate_vars), "variables\n")
+```
+
+# Summary and Conclusions
+
+```{r summary}
+cat("\n========================================\n")
+cat("FINAL SUMMARY - AVERAGE CV ACCURACY\n")
+cat("========================================\n\n")
+
+cat("1. Forward Stepwise Selection with BIC:\n")
+cat("   Average CV Accuracy:", round(forward_bic_mean_cv_accuracy, 4), "\n\n")
+
+cat("2. LASSO Regularization:\n")
+cat("   Average CV Accuracy:", round(lasso_mean_cv_accuracy, 4), "\n\n")
+
+cat("3. Elastic Net Regularization:\n")
+cat("   Average CV Accuracy:", round(elastic_net_mean_cv_accuracy, 4), "\n\n")
+
+cat("4. Adaptive LASSO:\n")
+cat("   Average CV Accuracy:", round(adaptive_lasso_mean_cv_accuracy, 4), "\n\n")
+
+cat("5. Univariate Filtering + Forward BIC:\n")
+cat("   Average CV Accuracy:", round(univariate_forward_mean_cv_accuracy, 4), "\n\n")
+
+cat("Best Model:", best_model_name, "\n")
+cat("Best Average CV Accuracy:", round(comparison_results$Avg_CV_Accuracy[best_model_idx], 4), "\n")
+```

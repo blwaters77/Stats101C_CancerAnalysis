@@ -1,0 +1,625 @@
+---
+title: "Samuel_Kelly_HW4"
+author: "Samuel Kelly"
+date: "2025-10-31"
+uid: "905-941-478"
+output: pdf_document
+---
+
+**UID:** `r rmarkdown::metadata$uid`
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+**Question 3**
+```{r}
+train <- read.csv("SkinCancerTrain.csv")
+test <- read.csv("SkinCancerTestNoY.csv")
+```
+
+```{r}
+# types and helpers
+if ("Cancer" %in% names(train)) train$Cancer <- factor(train$Cancer, levels = c("Benign", "Malignant"))
+char_to_factor <- function(df) {
+  i <- vapply(df, is.character, logical(1))
+  df[i] <- lapply(df[i], as.factor)
+  df
+}
+train <- char_to_factor(train)
+test  <- char_to_factor(test)
+preds_train <- setdiff(names(train), "Cancer")
+preds_test  <- names(test)
+num_train <- preds_train[vapply(train[preds_train], is.numeric, logical(1))]
+cat_train <- preds_train[vapply(train[preds_train], is.factor, logical(1))]
+num_test  <- preds_test[vapply(test[preds_test], is.numeric, logical(1))]
+cat_test  <- preds_test[vapply(test[preds_test], is.factor, logical(1))]
+mode_val <- function(x) { ux <- x[!is.na(x)]; if (length(ux) == 0) return(NA); names(which.max(table(ux))) }
+```
+
+
+```{r}
+cat("d.5) Removing noisy/irrelevant features BEFORE imputation\n")
+
+# Remove noisy/irrelevant predictors that don't contribute to skin cancer prediction
+remove_cols <- unique(c(
+  # Obviously irrelevant lifestyle/preference variables
+  "preferred_shoe_type",
+  "education",
+  "occupation",
+  "uses_smartwatch",
+  "favorite_cuisine",
+  "desk_height_cm",
+  "zip_code_last_digit",
+  "vitamin_d_supplement",
+  "commute_minutes",
+  "music_genre",
+  "phone_brand",
+  "favorite_color",
+  "pets",
+  "exercise_freq_per_week",
+  "access_to_nude_beach",
+  "near_high_power_cables",
+  "participates_outdoor_sports",
+  
+  # Geographic variables (latitude/longitude are noisy without proper handling)
+  "residence_lon",
+  "residence_lat",
+  
+  # Variables with high cardinality or questionable relevance
+  "distance_from_beach_km",
+  "sunscreen_type",
+  "sunscreen_brand"
+))
+
+train <- train[ , setdiff(names(train), remove_cols), drop = FALSE]
+test  <- test[  , setdiff(names(test),  remove_cols), drop = FALSE]
+cat("Removed", length(remove_cols), "noisy columns BEFORE imputation.\n")
+cat("Training columns:", ncol(train), "\n")
+cat("Testing columns:", ncol(test), "\n")
+```
+
+```{r}
+cat("e) Imputing missing values using missForest (Random Forest imputation)\n")
+library(missForest)
+
+# Prepare data for imputation - need to handle Cancer column separately
+train_cancer <- train$Cancer
+train_for_impute <- train[, setdiff(names(train), "Cancer")]
+
+# Convert character to factor for missForest
+for (col in names(train_for_impute)) {
+  if (is.character(train_for_impute[[col]])) {
+    train_for_impute[[col]] <- as.factor(train_for_impute[[col]])
+  }
+}
+for (col in names(test)) {
+  if (is.character(test[[col]])) {
+    test[[col]] <- as.factor(test[[col]])
+  }
+}
+
+# Impute training data SEPARATELY (no data leakage)
+cat("Running missForest on training data (this may take a few minutes)...\n")
+set.seed(123)
+imputed_train <- missForest(train_for_impute, maxiter = 10, ntree = 100, verbose = FALSE)
+train_imputed <- imputed_train$ximp
+cat("Training OOB imputation error - NRMSE:", round(imputed_train$OOBerror[1], 4), 
+    ", PFC:", round(imputed_train$OOBerror[2], 4), "\n")
+
+# Impute test data SEPARATELY (no data leakage - test imputed independently)
+cat("Running missForest on test data...\n")
+set.seed(123)
+imputed_test <- missForest(test, maxiter = 10, ntree = 100, verbose = FALSE)
+test_imputed <- imputed_test$ximp
+cat("Test OOB imputation error - NRMSE:", round(imputed_test$OOBerror[1], 4), 
+    ", PFC:", round(imputed_test$OOBerror[2], 4), "\n")
+
+# Add back Cancer column and replace original dataframes
+train <- cbind(train_imputed, Cancer = train_cancer)
+test <- test_imputed
+
+cat("missForest imputation complete.\n")
+cat("Training missing after imputation:", sum(is.na(train)), "\n")
+cat("Test missing after imputation:", sum(is.na(test)), "\n")
+```
+
+```{r}
+# Remove ID column if it exists
+train <- train[, !names(train) %in% c("X"), drop = FALSE]
+test <- test[, !names(test) %in% c("X"), drop = FALSE]
+```
+
+```{r}
+cat("Converting all character columns to factors...\n")
+for (col in names(train)) {
+  if (is.character(train[[col]])) {
+    train[[col]] <- as.factor(train[[col]])
+  }
+}
+for (col in names(test)) {
+  if (is.character(test[[col]])) {
+    test[[col]] <- as.factor(test[[col]])
+  }
+}
+
+# Align factor levels between train and test
+common_cols <- intersect(names(train), names(test))
+for (col in common_cols) {
+  if (is.factor(train[[col]]) && is.factor(test[[col]])) {
+    all_levels <- union(levels(train[[col]]), levels(test[[col]]))
+    train[[col]] <- factor(train[[col]], levels = all_levels)
+    test[[col]] <- factor(test[[col]], levels = all_levels)
+  }
+}
+
+cat("Cleaning factor level names (replacing spaces and special characters)...\n")
+
+# Function to clean level names
+clean_levels <- function(x) {
+  gsub(" ", "_", x)  # Replace spaces with underscores
+}
+
+# Clean factor levels in train
+for (col in names(train)) {
+  if (is.factor(train[[col]])) {
+    levels(train[[col]]) <- clean_levels(levels(train[[col]]))
+  }
+}
+
+# Clean factor levels in test
+for (col in names(test)) {
+  if (is.factor(test[[col]])) {
+    levels(test[[col]]) <- clean_levels(levels(test[[col]]))
+  }
+}
+
+cat("Factor levels cleaned.\n")
+
+cat("Training dimensions:", dim(train), "\n")
+cat("Testing dimensions:", dim(test), "\n")
+cat("Factor variables:", sum(sapply(train, is.factor)), "\n")
+cat("Numeric variables:", sum(sapply(train, is.numeric)), "\n")
+```
+
+
+```{r}
+write.csv(train, "train_imputed.csv")
+write.csv(test, "test_imputed.csv")
+```
+
+
+```{r}
+cat("f) Creating interaction terms\n")
+
+# Interaction 1: years_lived_at_address * avg_daily_uv
+if ("years_lived_at_address" %in% names(train) && "avg_daily_uv" %in% names(train)) {
+  train$years_uv_interaction <- train$years_lived_at_address * train$avg_daily_uv
+  test$years_uv_interaction <- test$years_lived_at_address * test$avg_daily_uv
+  cat("Created interaction: years_lived_at_address * avg_daily_uv\n")
+}
+
+# Interaction 2: age * avg_daily_uv (cumulative lifetime UV exposure proxy)
+if ("age" %in% names(train) && "avg_daily_uv" %in% names(train)) {
+  train$age_uv_interaction <- train$age * train$avg_daily_uv
+  test$age_uv_interaction <- test$age * test$avg_daily_uv
+  cat("Created interaction: age * avg_daily_uv\n")
+}
+
+# Interaction 3: age * number_of_lesions
+if ("age" %in% names(train) && "number_of_lesions" %in% names(train)) {
+  train$age_lesions <- train$age * train$number_of_lesions
+  test$age_lesions <- test$age * test$number_of_lesions
+  cat("Created interaction: age * number_of_lesions\n")
+}
+
+cat("Interaction terms created.\n")
+```
+
+```{r}
+cat("g) Post-imputation missing values (should be 0):\n")
+cat("Training:", sum(is.na(train)), "\n")
+cat("Testing:", sum(is.na(test)), "\n")
+cat("Training dimensions:", dim(train), "\n")
+cat("Testing dimensions:", dim(test), "\n")
+```
+
+**Note all other outputs for question 5 are after the remaining code chunks**
+
+```{r}
+library(caret)
+cat("=== Standardizing Numeric Variables Only (Keeping Factors As-Is) ===\n")
+
+# Identify numeric predictors (excluding response variable Cancer)
+preds_train <- setdiff(names(train), "Cancer")
+numeric_cols <- preds_train[sapply(train[preds_train], is.numeric)]
+factor_cols <- preds_train[sapply(train[preds_train], is.factor)]
+
+cat("Numeric variables to standardize:", length(numeric_cols), "\n")
+cat("Factor variables (untouched):", length(factor_cols), "\n")
+
+# Standardize only numeric variables using training data parameters
+if (length(numeric_cols) > 0) {
+  pp <- preProcess(train[numeric_cols], method = c("center", "scale"))
+  train[numeric_cols] <- predict(pp, train[numeric_cols])
+  
+  # Apply same standardization to test (using training parameters)
+  numeric_cols_test <- numeric_cols[numeric_cols %in% names(test)]
+  if (length(numeric_cols_test) > 0) {
+    test[numeric_cols_test] <- predict(pp, test[numeric_cols_test])
+  }
+  cat("Standardized", length(numeric_cols), "numeric predictors.\n")
+}
+
+cat("\nFinal data summary:\n")
+cat("Training dimensions:", dim(train), "\n")
+cat("Testing dimensions:", dim(test), "\n")
+```
+
+
+```{r}
+library(glmnet)
+cat("=== STEP 1: LASSO for Variable Selection ===\n")
+cat("Checking for missing values before training...\n")
+miss_train <- sum(is.na(train))
+if (miss_train > 0) {
+  train <- train[complete.cases(train), ]
+  cat("Removed rows with missing values. New training size:", nrow(train), "\n")
+} else {
+  cat("No missing values found.\n")
+}
+
+# Run LASSO with 5-fold CV to select best lambda
+ctrl_lasso <- trainControl(method = "cv", number = 5, classProbs = TRUE)
+lambda_grid <- expand.grid(alpha = 1, lambda = 10^seq(-4, 1, length = 20))
+fit_lasso <- train(Cancer ~ ., data = train, method = "glmnet", family = "binomial", 
+                   trControl = ctrl_lasso, tuneGrid = lambda_grid, metric = "Accuracy")
+
+cat("\nLASSO Results:\n")
+cat("Best lambda:", fit_lasso$bestTune$lambda, "\n")
+cat("LASSO CV Accuracy:", round(max(fit_lasso$results$Accuracy), 4), "\n")
+cat("LASSO CV Error Rate:", round(1 - max(fit_lasso$results$Accuracy), 4), "\n")
+
+# Extract non-zero coefficients from LASSO
+lasso_coefs <- coef(fit_lasso$finalModel, s = fit_lasso$bestTune$lambda)
+lasso_coef_matrix <- as.matrix(lasso_coefs)
+nonzero_idx <- which(lasso_coef_matrix != 0)
+selected_vars <- rownames(lasso_coef_matrix)[nonzero_idx]
+selected_vars <- selected_vars[selected_vars != "(Intercept)"]  # Remove intercept
+
+cat("\nVariables selected by LASSO (", length(selected_vars), "):\n")
+print(selected_vars)
+```
+
+```{r}
+cat("\n=== STEP 2: Full Logistic Regression with LASSO-Selected Variables ===\n")
+
+# Get all predictor names (excluding Cancer)
+all_predictors <- setdiff(names(train), "Cancer")
+
+# Function to map dummy names back to original variable names
+map_to_original_vars <- function(dummy_names, original_vars) {
+  mapped_vars <- character(0)
+  
+  for (dummy in dummy_names) {
+    # Check if it's an exact match (numeric variable)
+    if (dummy %in% original_vars) {
+      mapped_vars <- c(mapped_vars, dummy)
+    } else {
+      # It's a dummy variable - find the original factor it came from
+      for (orig in original_vars) {
+        # Check if dummy starts with the original variable name
+        if (startsWith(dummy, orig)) {
+          mapped_vars <- c(mapped_vars, orig)
+          break
+        }
+      }
+    }
+  }
+  
+  # Return unique original variable names
+  unique(mapped_vars)
+}
+
+# Map LASSO-selected dummies back to original variables
+original_selected_vars <- map_to_original_vars(selected_vars, all_predictors)
+
+cat("LASSO selected", length(selected_vars), "coefficients (including dummies)\n")
+cat("Mapped to", length(original_selected_vars), "original variables:\n")
+print(original_selected_vars)
+
+# Build formula with ORIGINAL variable names
+if (length(original_selected_vars) > 0) {
+  formula_selected <- as.formula(paste("Cancer ~", paste(original_selected_vars, collapse = " + ")))
+  
+  # Fit full logistic regression
+  fit_logistic <- glm(formula_selected, data = train, family = binomial)
+  
+  cat("\nFull logistic model fitted with", length(original_selected_vars), "predictors.\n")
+  cat("\nLogistic Regression Coefficients:\n")
+  print(summary(fit_logistic)$coefficients)
+  
+  # Training accuracy
+  train_probs_logistic <- predict(fit_logistic, newdata = train, type = "response")
+  train_pred_logistic <- ifelse(train_probs_logistic > 0.5, "Malignant", "Benign")
+  train_acc_logistic <- mean(train_pred_logistic == train$Cancer)
+  
+  cat("\nFull Logistic Model Training Accuracy:", round(train_acc_logistic, 4), "\n")
+  cat("Full Logistic Model Training Error Rate:", round(1 - train_acc_logistic, 4), "\n")
+  
+  # 5-fold CV
+  cat("\nRunning 5-fold CV on full logistic model...\n")
+  set.seed(123)
+  cv_folds <- createFolds(train$Cancer, k = 5, list = TRUE, returnTrain = FALSE)
+  cv_accuracies <- numeric(5)
+  
+  for (i in 1:5) {
+    train_cv <- train[-cv_folds[[i]], ]
+    test_cv <- train[cv_folds[[i]], ]
+    
+    model_cv <- glm(formula_selected, data = train_cv, family = binomial)
+    probs_cv <- predict(model_cv, newdata = test_cv, type = "response")
+    preds_cv <- ifelse(probs_cv > 0.5, "Malignant", "Benign")
+    cv_accuracies[i] <- mean(preds_cv == test_cv$Cancer)
+  }
+  
+  cat("Full Logistic Model CV Accuracies by fold:", round(cv_accuracies, 4), "\n")
+  cat("Full Logistic Model Mean CV Accuracy:", round(mean(cv_accuracies), 4), "\n")
+  cat("Full Logistic Model CV Error Rate:", round(1 - mean(cv_accuracies), 4), "\n")
+  
+} else {
+  cat("WARNING: No variables selected by LASSO. Using intercept-only model.\n")
+  fit_logistic <- glm(Cancer ~ 1, data = train, family = binomial)
+}
+```
+
+
+```{r}
+cat("\n=== Full Logistic with Top 35 LASSO Variables ===\n")
+
+# Sort by absolute coefficient value and keep top 35
+lasso_coef_df <- data.frame(
+  var = rownames(lasso_coef_matrix),
+  coef = abs(as.numeric(lasso_coef_matrix))
+)
+lasso_coef_df <- lasso_coef_df[lasso_coef_df$var != "(Intercept)", ]
+lasso_coef_df <- lasso_coef_df[order(-lasso_coef_df$coef), ]
+selected_vars_top35 <- head(lasso_coef_df$var, 35)
+
+cat("Top 35 variables by absolute coefficient:\n")
+print(selected_vars_top35)
+
+# Build formula with top 35 predictors
+formula_top35 <- as.formula(paste("Cancer ~", paste(selected_vars_top35, collapse = " + ")))
+
+# Fit full logistic regression with top 35 variables
+fit_logistic_top35 <- glm(formula_top35, data = train, family = binomial)
+
+cat("\nFull logistic model fitted with", length(selected_vars_top35), "predictors.\n")
+
+# Training accuracy
+train_probs_top35 <- predict(fit_logistic_top35, newdata = train, type = "response")
+train_pred_top35 <- ifelse(train_probs_top35 > 0.5, "Malignant", "Benign")
+train_acc_top35 <- mean(train_pred_top35 == train$Cancer)
+cat("Training Accuracy (Top 35):", round(train_acc_top35, 4), "\n")
+
+# 5-fold CV for the top 35 logistic model
+cat("\nRunning 5-fold CV on Top 35 logistic model...\n")
+set.seed(200)
+cv_folds_top35 <- createFolds(train$Cancer, k = 5, list = TRUE, returnTrain = FALSE)
+cv_accuracies_top35 <- numeric(5)
+
+for (i in 1:5) {
+  train_cv <- train[-cv_folds_top35[[i]], ]
+  test_cv <- train[cv_folds_top35[[i]], ]
+  
+  model_cv <- glm(formula_top35, data = train_cv, family = binomial)
+  probs_cv <- predict(model_cv, newdata = test_cv, type = "response")
+  preds_cv <- ifelse(probs_cv > 0.5, "Malignant", "Benign")
+  cv_accuracies_top35[i] <- mean(preds_cv == test_cv$Cancer)
+}
+
+cat("CV Accuracies by fold:", round(cv_accuracies_top35, 4), "\n")
+cat("Mean CV Accuracy (Top 35):", round(mean(cv_accuracies_top35), 4), "\n")
+cat("CV Error Rate (Top 35):", round(1 - mean(cv_accuracies_top35), 4), "\n")
+
+# Compare with full model (all 43 vars)
+cat("\n=== Comparison ===\n")
+cat("All LASSO vars (43) CV Accuracy:", round(mean(cv_accuracies), 4), "\n")
+cat("Top 35 vars CV Accuracy:", round(mean(cv_accuracies_top35), 4), "\n")
+```
+
+
+```{r}
+cat("\n=== STEP 3: LDA with LASSO-Selected Variables ===\n")
+library(MASS)
+
+if (length(selected_vars) > 0) {
+  # Create formula with selected predictors (same as logistic)
+  formula_lda <- as.formula(paste("Cancer ~", paste(selected_vars, collapse = " + ")))
+  
+  # Fit LDA model on full training data
+  fit_lda <- lda(formula_lda, data = train)
+  
+  cat("LDA model fitted with", length(selected_vars), "predictors.\n")
+  
+  # Training accuracy
+  train_pred_lda <- predict(fit_lda, newdata = train)$class
+  train_acc_lda <- mean(train_pred_lda == train$Cancer)
+  cat("LDA Training Accuracy:", round(train_acc_lda, 4), "\n")
+  
+  # 5-fold CV for LDA
+  cat("\nRunning 5-fold CV on LDA model...\n")
+  set.seed(123)
+  cv_folds_lda <- createFolds(train$Cancer, k = 5, list = TRUE, returnTrain = FALSE)
+  cv_accuracies_lda <- numeric(5)
+  
+  for (i in 1:5) {
+    train_cv <- train[-cv_folds_lda[[i]], ]
+    test_cv <- train[cv_folds_lda[[i]], ]
+    
+    model_lda_cv <- lda(formula_lda, data = train_cv)
+    preds_lda_cv <- predict(model_lda_cv, newdata = test_cv)$class
+    cv_accuracies_lda[i] <- mean(preds_lda_cv == test_cv$Cancer)
+  }
+  
+  cat("LDA CV Accuracies by fold:", round(cv_accuracies_lda, 4), "\n")
+  cat("LDA Mean CV Accuracy:", round(mean(cv_accuracies_lda), 4), "\n")
+  cat("LDA CV Error Rate:", round(1 - mean(cv_accuracies_lda), 4), "\n")
+  
+  # Compare with Logistic
+  cat("\n=== Model Comparison ===\n")
+  cat("Logistic Mean CV Accuracy:", round(mean(cv_accuracies), 4), "\n")
+  cat("LDA Mean CV Accuracy:", round(mean(cv_accuracies_lda), 4), "\n")
+  
+} else {
+  cat("WARNING: No variables selected. Cannot fit LDA.\n")
+}
+```
+
+```{r}
+cat("\n=== Generating LDA Submission File ===\n")
+
+# Use the LDA model for predictions on test data
+cat("Making predictions with LDA model...\n")
+pred_lda <- predict(fit_lda, newdata = test_pred)$class
+cat("Made", length(pred_lda), "predictions.\n")
+
+pred_lda <- as.character(pred_lda)
+
+# Handle any issues
+if (length(pred_lda) != length(test_ids)) {
+  cat("ERROR: Predictions don't match test IDs. Filling missing with majority class.\n")
+  pred_lda_full <- rep(majority_class, length(test_ids))
+  pred_lda_full[seq_along(pred_lda)] <- pred_lda
+  pred_lda <- pred_lda_full
+}
+
+pred_lda[is.na(pred_lda)] <- majority_class
+pred_lda[!pred_lda %in% c("Benign", "Malignant")] <- majority_class
+
+# Create submission dataframe
+submission_lda <- data.frame(ID = test_ids, Cancer = pred_lda, stringsAsFactors = FALSE)
+write.csv(submission_lda, "lda_submission.csv", row.names = FALSE, na = "")
+
+cat("LDA submission file 'lda_submission.csv' created with", nrow(submission_lda), "predictions.\n")
+cat("Prediction distribution:\n")
+print(table(submission_lda$Cancer))
+cat("\nFirst few predictions:\n")
+print(head(submission_lda))
+```
+
+
+
+```{r}
+cat("Creating Kaggle submission file...\n")
+test_original <- read.csv("SkinCancerTestNoY.csv")
+if ("ID" %in% names(test_original)) {
+  test_ids <- test_original$ID
+} else if (any(grepl("id|ID", names(test_original), ignore.case = TRUE))) {
+  id_col <- names(test_original)[grepl("id|ID", names(test_original), ignore.case = TRUE)][1]
+  test_ids <- test_original[[id_col]]
+} else {
+  test_ids <- seq_len(nrow(test_original))
+  cat("No ID column found, using row numbers 1 to", nrow(test_original), "\n")
+}
+
+cat("Test IDs:", length(test_ids), "values. Unique:", length(unique(test_ids)), "\n")
+if (length(test_ids) != length(unique(test_ids))) {
+  cat("WARNING: Duplicate IDs found! Using row positions as IDs instead.\n")
+  test_ids <- seq_len(nrow(test_original))
+}
+
+test_pred <- test
+
+preds_train <- setdiff(names(train), "Cancer")
+test_pred <- test_pred[, preds_train[preds_train %in% names(test_pred)], drop = FALSE]
+
+missing_cols <- setdiff(preds_train, names(test_pred))
+if (length(missing_cols) > 0) {
+  cat("WARNING: Test set missing", length(missing_cols), "features. Adding as zeros.\n")
+  for (col in missing_cols) {
+    test_pred[[col]] <- 0
+  }
+}
+
+test_pred <- test_pred[, preds_train, drop = FALSE]
+cat("Test set has", nrow(test_pred), "rows and", ncol(test_pred), "predictors matching training.\n")
+
+cat("Checking for missing values in test set...\n")
+miss_test <- sum(is.na(test_pred))
+if (miss_test > 0) {
+  cat("Found", miss_test, "missing values. Imputing with column medians from training...\n")
+  for (col in preds_train) {
+    if (any(is.na(test_pred[[col]]))) {
+      med_val <- median(train[[col]], na.rm = TRUE)
+      if (is.finite(med_val)) {
+        test_pred[[col]][is.na(test_pred[[col]])] <- med_val
+      } else {
+        test_pred[[col]][is.na(test_pred[[col]])] <- 0
+      }
+    }
+  }
+  cat("Imputation complete. Remaining missing:", sum(is.na(test_pred)), "\n")
+} else {
+  cat("No missing values found.\n")
+}
+
+# Use the full logistic model for predictions
+cat("Making predictions with full logistic model...\n")
+pred_probs <- predict(fit_logistic, newdata = test_pred, type = "response")
+pred <- ifelse(pred_probs > 0.5, "Malignant", "Benign")
+cat("Made predictions for", length(pred), "rows out of", nrow(test_pred), "test rows.\n")
+
+pred <- as.character(pred)
+majority_class <- names(which.max(table(train$Cancer)))
+
+if (length(pred) != length(test_ids)) {
+  cat("ERROR: Predictions don't match test IDs. Filling missing with majority class.\n")
+  pred_full <- rep(majority_class, length(test_ids))
+  pred_full[seq_along(pred)] <- pred
+  pred <- pred_full
+}
+
+pred[is.na(pred)] <- majority_class
+pred[!pred %in% c("Benign", "Malignant")] <- majority_class
+
+cat("Checking for null values in predictions:", sum(is.na(pred)), "\n")
+submission <- data.frame(ID = test_ids, Cancer = pred, stringsAsFactors = FALSE)
+write.csv(submission, "submission.csv", row.names = FALSE, na = "")
+cat("Submission file 'submission.csv' created with", nrow(submission), "predictions.\n")
+cat("Number of NAs in submission:", sum(is.na(submission)), "\n")
+cat("First few predictions:\n")
+print(head(submission))
+```
+
+```{r}
+cat("b) Final Model Summary:\n")
+cat("\n--- LASSO Variable Selection ---\n")
+cat("Best lambda:", fit_lasso$bestTune$lambda, "\n")
+cat("Variables selected:", length(selected_vars), "\n")
+cat("Selected variables:", paste(selected_vars, collapse = ", "), "\n")
+
+cat("\n--- Full Logistic Regression Coefficients ---\n")
+print(coef(fit_logistic))
+```
+
+```{r}
+cat("c) Model Performance:\n")
+cat("\n--- LASSO CV Performance ---\n")
+cat("LASSO CV Accuracy:", round(max(fit_lasso$results$Accuracy), 4), "\n")
+
+cat("\n--- Full Logistic Model Performance ---\n")
+train_pred_final <- ifelse(predict(fit_logistic, newdata = train, type = "response") > 0.5, "Malignant", "Benign")
+train_acc_final <- mean(train_pred_final == train$Cancer)
+cat("Training Accuracy:", round(train_acc_final, 4), "\n")
+cat("Training Error Rate:", round(1 - train_acc_final, 4), "\n")
+cat("Mean CV Accuracy:", round(mean(cv_accuracies), 4), "\n")
+cat("CV Error Rate:", round(1 - mean(cv_accuracies), 4), "\n")
+```
+
+**5d**
+Kaggle Accuracy: 0.060310
+
+**5e**
+Kaggle Ranking: 27

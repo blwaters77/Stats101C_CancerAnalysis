@@ -66,7 +66,7 @@ cat("Factor features:", sum(sapply(X_train, is.factor)), "\n")
 
 ```{r rf-all-features}
 # Train random forest model with all features
-set.seed(42)
+set.seed(123)
 rf_model <- randomForest(
   x = X_train,
   y = y_train,
@@ -126,5 +126,18 @@ cat("AUC:", round(as.numeric(auc_value), 4), "\n")
 # Plot ROC curve
 plot(roc_obj, main = "ROC Curve - Training Data", 
      print.auc = TRUE, legacy.axes = TRUE)
+```
+
+```{r}
+test_pred <- predict(rf_model, X_test, type = "response")
+
+
+# Create submission dataframe with optimized predictions
+submission_class_opt <- data.frame(
+  ID = submission_id,
+  Cancer = test_pred_opt
+)
+
+write.csv(submission_class_opt, "rf_3.csv", row.names = FALSE)
 ```
 

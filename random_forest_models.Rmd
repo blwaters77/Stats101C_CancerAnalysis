@@ -243,4 +243,11 @@ print(table(test_pred_opt))
 ```
 
 
+```{r}
+submission_class_opt <- data.frame(
+  ID = submission_id,
+  Cancer = test_pred_opt
+)
+print(submission_class_opt)
+```
 

@@ -21,10 +21,9 @@ clean_skin_cancer_data_rf <- function(train, test) {
   # ============================================================================
   # Step 1: Remove Noisy Variables
   # ============================================================================
-  vars_to_remove <- c(
+vars_to_remove <- c(
     "monthly_screen_time_minutes",
     "preferred_shoe_type",
-    "years_lived_at_address",
     "participates_outdoor_sports",
     "uses_smartwatch",
     "favorite_cuisine",
@@ -38,16 +37,11 @@ clean_skin_cancer_data_rf <- function(train, test) {
     "pets",
     "exercise_freq_per_week",
     "access_to_nude_beach",
-    "distance_from_beach_km",
+   "distance_from_beach_km",
     "outdoor_job",
-    "education",
-    "urban_rural",
-    "occupation",
     "residence_lon",
     "residence_lat",
     "near_high_power_cables",
-    "sunscreen_brand",
-    "sunscreen_type"
   )
   
   train <- train[, !names(train) %in% vars_to_remove]
